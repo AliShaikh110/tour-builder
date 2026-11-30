@@ -23,15 +23,18 @@ export function setToken(token: string | null): void {
   }
 }
 
-/** An error answer from the API: { error: { message, details? } }, or status 0 when the server can't be reached. */
+/** An error answer from the API: { error: { message, code?, details? } }, or status 0 when the server can't be reached. */
 export class ApiError extends Error {
   status: number;
   details?: { path: string; message: string }[];
+  /** A fixed name for some errors, e.g. ACCOUNT_BLOCKED or SIGN_UP_EXPIRED. */
+  code?: string;
 
-  constructor(status: number, message: string, details?: ApiError["details"]) {
+  constructor(status: number, message: string, details?: ApiError["details"], code?: string) {
     super(message);
     this.status = status;
     this.details = details;
+    this.code = code;
   }
 }
 
@@ -95,7 +98,8 @@ export async function api<T = unknown>(path: string, options: RequestOptions = {
   const data = await response.json().catch(() => null);
   if (response.ok) return data as T;
 
-  if (response.status === 401 && token) {
+  // An expired login, or an account an admin has blocked: the token is no use any more.
+  if ((response.status === 401 || data?.error?.code === "ACCOUNT_BLOCKED") && token) {
     if (options.redirectOn401 === false) setToken(null);
     else goToLogin();
   }
@@ -103,5 +107,6 @@ export async function api<T = unknown>(path: string, options: RequestOptions = {
     response.status,
     data?.error?.message ?? `The server answered with an error (${response.status}).`,
     data?.error?.details,
+    data?.error?.code,
   );
 }
