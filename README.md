@@ -45,13 +45,15 @@ changing it.
   login (you come back to the page you asked for afterwards); the header shows your email and
   **Log out**. If the login expires, the app logs out and opens the login page.
 - **Dashboard (`/`)**: your tours (24 at a time, then **Load more tours**), with thumbnail, title,
-  scene count, last edit and a Draft badge. Each card's menu: Open editor, Open viewer, Export as
-  .zip, Delete (deleting also removes its photos). **Import tour** reads a .zip made by Export
-  (see below).
-- **Create wizard**: seven steps (Title, Address, Category, Photos, Audience, Add-ons, Review),
-  one question per screen. Enter moves forward, ▲/▼ move between steps, and completed steps in
-  the progress bar can be revisited. Photos are checked for the 2:1 panorama ratio; other images
-  become 2D scenes. **Create tour** saves a draft and opens the editor.
+  category, scene count, last edit and a Draft badge. When your tours span two or more categories,
+  chips above them (All · Real Estate 2 · …) filter the list; the filtering is done by the backend
+  (`GET /api/tours?category=`), so it covers tours not loaded yet. Each card's menu: Open editor,
+  Open viewer, Export as .zip, Delete (deleting also removes its photos). **Import tour** reads a
+  .zip made by Export (see below).
+- **Create tour**: one screen asking for a title, a category (default "Other") and, optionally,
+  photos. Photos are checked for the 2:1 panorama ratio; other images become 2D scenes.
+  **Create tour** saves a draft and opens the editor. The category can be changed later in the
+  editor under Settings › General.
 - **Start from demo tour**: downloads three panoramas of Cape Florida Light from the Photo Sphere
   Viewer demo data, uploads them to a new tour and links them both ways.
 - **Saving**: every edit shows at once and is saved to the server about a second later (the top

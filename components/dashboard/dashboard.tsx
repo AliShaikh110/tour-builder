@@ -8,16 +8,20 @@ import { Logo } from "@/components/logo";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { CreateTourWizard } from "@/components/wizard/create-tour-wizard";
 import { ApiError, errorMessage } from "@/lib/api";
 import { useAuthStore } from "@/lib/auth";
+import { CATEGORIES, CATEGORY_LABELS } from "@/lib/constants";
 import { flushAllSaves } from "@/lib/autosave";
 import { buildDemoTour, DEMO_TOUR_INFO } from "@/lib/demo-tour";
 import { importTour, TourFileError } from "@/lib/export";
 import { plural } from "@/lib/format";
 import { baseName } from "@/lib/image";
 import { putMedia } from "@/lib/media-db";
-import { createFilledTour, fetchTours, type TourSummary } from "@/lib/tours-api";
+import { createFilledTour, fetchTours, type CategoryCounts, type TourSummary } from "@/lib/tours-api";
+import type { TourCategory } from "@/lib/types";
+import { cn } from "@/lib/utils";
 import { GlobeArt } from "./globe-art";
 import { TourCard } from "./tour-card";
 
@@ -46,9 +50,49 @@ export function DashboardHeader() {
 }
 
 interface TourList {
+  /** The category these items were loaded for (null: all of them). */
+  category: TourCategory | null;
   items: TourSummary[];
   total: number;
   page: number;
+  /** All your tours by category, whatever the filter. */
+  categories: CategoryCounts;
+}
+
+/** Chips to show only one category of tours, each with its count. */
+function CategoryFilter({
+  counts,
+  value,
+  onChange,
+}: {
+  counts: CategoryCounts;
+  value: TourCategory | null;
+  onChange: (category: TourCategory | null) => void;
+}) {
+  const all = Object.values(counts).reduce((sum, n) => sum + (n ?? 0), 0);
+  const used = CATEGORIES.filter((c) => counts[c.id] || c.id === value);
+  const chip =
+    "h-8 gap-1.5 rounded-full px-3 data-[state=on]:border-primary data-[state=on]:bg-primary/15 data-[state=on]:text-foreground";
+  return (
+    <ToggleGroup
+      type="single"
+      variant="outline"
+      value={value ?? "all"}
+      // Clicking the chip that is already on would clear it; keep it on instead.
+      onValueChange={(next) => next && onChange(next === "all" ? null : (next as TourCategory))}
+      aria-label="Filter tours by category"
+      className="mb-6 w-full flex-wrap"
+    >
+      <ToggleGroupItem value="all" className={chip}>
+        All <span className="text-muted-foreground tabular-nums">{all}</span>
+      </ToggleGroupItem>
+      {used.map((c) => (
+        <ToggleGroupItem key={c.id} value={c.id} className={chip}>
+          {c.label} <span className="text-muted-foreground tabular-nums">{counts[c.id] ?? 0}</span>
+        </ToggleGroupItem>
+      ))}
+    </ToggleGroup>
+  );
 }
 
 export function Dashboard() {
@@ -58,6 +102,7 @@ export function Dashboard() {
   const [reloads, setReloads] = useState(0);
   const [loadingMore, setLoadingMore] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [filter, setFilter] = useState<TourCategory | null>(null);
   const [demoProgress, setDemoProgress] = useState<{ done: number; total: number } | null>(null);
   const [importing, setImporting] = useState(false);
   const importInput = useRef<HTMLInputElement>(null);
@@ -67,21 +112,27 @@ export function Dashboard() {
   useEffect(() => {
     let cancelled = false;
     flushAllSaves()
-      .then(() => fetchTours(1, PAGE_SIZE))
+      .then(() => fetchTours(1, PAGE_SIZE, filter ?? undefined))
       .then(
         (page) => {
           if (cancelled) return;
-          setList({ items: page.items, total: page.total, page: 1 });
+          setList({ category: filter, items: page.items, total: page.total, page: 1, categories: page.categories });
           setLoadError(null);
         },
         (error) => {
-          if (!cancelled) setLoadError(errorMessage(error));
+          if (cancelled) return;
+          if (!list) return setLoadError(errorMessage(error));
+          // Keep showing the tours already loaded, and the filter they were loaded for.
+          toast.error("Couldn't load your tours", { description: errorMessage(error) });
+          setFilter(list.category);
         },
       );
     return () => {
       cancelled = true;
     };
-  }, [reloads]);
+    // `list` is only read when a load fails, so a new list doesn't trigger another load.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reloads, filter]);
 
   const reload = () => setReloads((n) => n + 1);
 
@@ -89,9 +140,15 @@ export function Dashboard() {
     if (!list || loadingMore) return;
     setLoadingMore(true);
     try {
-      const next = await fetchTours(list.page + 1, PAGE_SIZE);
+      const next = await fetchTours(list.page + 1, PAGE_SIZE, list.category ?? undefined);
       const known = new Set(list.items.map((t) => t.id));
-      setList({ items: [...list.items, ...next.items.filter((t) => !known.has(t.id))], total: next.total, page: next.page });
+      setList({
+        ...list,
+        items: [...list.items, ...next.items.filter((t) => !known.has(t.id))],
+        total: next.total,
+        page: next.page,
+        categories: next.categories,
+      });
     } catch (error) {
       toast.error("Couldn't load more tours", { description: errorMessage(error) });
     } finally {
@@ -100,9 +157,13 @@ export function Dashboard() {
   }
 
   function removeFromList(tourId: string) {
-    setList((current) =>
-      current && { ...current, items: current.items.filter((t) => t.id !== tourId), total: current.total - 1 },
-    );
+    setList((current) => {
+      if (!current) return current;
+      const removed = current.items.find((t) => t.id === tourId);
+      const categories = { ...current.categories };
+      if (removed && categories[removed.category]) categories[removed.category]! -= 1;
+      return { ...current, items: current.items.filter((t) => t.id !== tourId), total: current.total - 1, categories };
+    });
   }
 
   async function startDemo() {
@@ -182,6 +243,13 @@ export function Dashboard() {
     </>
   );
 
+  // Every tour you have, whatever the filter. Older backends send no counts; then the page total is all we know.
+  const counted = list ? Object.values(list.categories).reduce((sum, n) => sum + (n ?? 0), 0) : 0;
+  const allTours = list ? (Object.keys(list.categories).length ? counted : list.total) : 0;
+  // Filtering is only useful with tours in two or more categories (or to get back to all of them).
+  const showFilter = !!list && (Object.values(list.categories).filter(Boolean).length > 1 || filter !== null);
+  const loadingFilter = !!list && list.category !== filter;
+
   let content;
   if (!list && loadError) {
     content = (
@@ -207,22 +275,45 @@ export function Dashboard() {
         <span className="sr-only">Loading your tours…</span>
       </div>
     );
-  } else if (list.items.length > 0) {
+  } else if (allTours > 0 || list.items.length > 0) {
     content = (
       <>
         <div className="mb-8 flex flex-wrap items-end justify-between gap-x-6 gap-y-4">
           <div>
             <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">Your tours</h1>
-            <p className="mt-1 text-sm text-muted-foreground">{plural(list.total, "tour")}</p>
+            <p className="mt-1 text-sm text-muted-foreground" aria-live="polite">
+              {list.category
+                ? `${plural(list.total, "tour")} in ${CATEGORY_LABELS[list.category]}`
+                : plural(allTours, "tour")}
+            </p>
           </div>
           <div className="flex flex-wrap gap-2">{actions}</div>
         </div>
-        <ul className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3" aria-label="Tours">
-          {list.items.map((tour) => (
-            <TourCard key={tour.id} tour={tour} onDeleted={removeFromList} />
-          ))}
-        </ul>
-        {list.items.length < list.total && (
+        {showFilter && <CategoryFilter counts={list.categories} value={filter} onChange={setFilter} />}
+        {list.items.length > 0 ? (
+          <ul
+            className={cn(
+              "grid gap-4 transition-opacity duration-150 sm:grid-cols-2 lg:grid-cols-3",
+              loadingFilter && "opacity-60",
+            )}
+            aria-label="Tours"
+            aria-busy={loadingFilter}
+          >
+            {list.items.map((tour) => (
+              <TourCard key={tour.id} tour={tour} onDeleted={removeFromList} />
+            ))}
+          </ul>
+        ) : (
+          <div className="flex flex-col items-center rounded-xl border border-dashed py-12 text-center">
+            <p className="text-sm text-muted-foreground">
+              No tours in {list.category ? CATEGORY_LABELS[list.category] : "this category"} yet.
+            </p>
+            <Button variant="outline" className="mt-4" onClick={() => setFilter(null)}>
+              Show all tours
+            </Button>
+          </div>
+        )}
+        {list.items.length > 0 && list.items.length < list.total && (
           <div className="mt-8 flex justify-center">
             <Button variant="outline" onClick={loadMore} disabled={loadingMore}>
               {loadingMore && <LoaderCircle className="animate-spin" aria-hidden="true" />}

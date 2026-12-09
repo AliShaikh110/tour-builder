@@ -3,6 +3,7 @@
 import { LoaderCircle, Music, Trash2 } from "lucide-react";
 import { useId, useRef, useState, type ChangeEvent, type ReactNode } from "react";
 import { toast } from "sonner";
+import { CategorySelect } from "@/components/category-select";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Slider } from "@/components/ui/slider";
@@ -46,6 +47,20 @@ function SwitchRow({
         <Switch id={id} checked={checked} onCheckedChange={onChange} disabled={disabled} />
       </div>
       {children}
+    </div>
+  );
+}
+
+function CategoryField({ tour }: { tour: Tour }) {
+  const updateTour = useTourStore((s) => s.updateTour);
+  const id = useId();
+  return (
+    <div className="space-y-2 border-b py-3">
+      <Label htmlFor={id} className="flex-col items-start gap-1">
+        <span className="text-sm">Category</span>
+        <span className="text-xs font-normal text-muted-foreground">Lets you filter your tours on the dashboard.</span>
+      </Label>
+      <CategorySelect id={id} value={tour.category} onChange={(category) => updateTour(tour.id, { category })} />
     </div>
   );
 }
@@ -141,6 +156,7 @@ export function SettingsPanel({ tour, currentId }: { tour: Tour; currentId: stri
         </TabsList>
 
         <TabsContent value="general" className="min-h-0 overflow-y-auto px-4 pb-4">
+          <CategoryField tour={tour} />
           <SwitchRow
             label="Always show hotspot titles"
             hint="Otherwise titles appear on hover."
