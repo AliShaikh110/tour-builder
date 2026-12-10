@@ -32,9 +32,21 @@ function fromApi({ media, ...rest }: ApiTour): Tour {
   return tour;
 }
 
-export async function fetchTours(page: number, limit: number): Promise<Page<TourSummary>> {
-  const result = await api<Page<ApiTourSummary>>(`/tours?page=${page}&limit=${limit}`);
+/** How many of your tours are in each category (categories with none are left out). */
+export type CategoryCounts = Partial<Record<TourCategory, number>>;
+
+/** A page of your tours, optionally only one category, plus your tour counts by category. */
+export async function fetchTours(
+  page: number,
+  limit: number,
+  category?: TourCategory,
+): Promise<Page<TourSummary> & { categories: CategoryCounts }> {
+  const query = new URLSearchParams({ page: String(page), limit: String(limit) });
+  if (category) query.set("category", category);
+  const result = await api<Page<ApiTourSummary> & { categories?: CategoryCounts }>(`/tours?${query}`);
   return {
+    categories: {},
+    ...result,
     ...result,
     items: result.items.map((t) => ({ ...t, createdAt: Date.parse(t.createdAt), updatedAt: Date.parse(t.updatedAt) })),
   };

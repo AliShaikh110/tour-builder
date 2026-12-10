@@ -26,6 +26,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { errorMessage } from "@/lib/api";
+import { CATEGORY_LABELS } from "@/lib/constants";
 import { formatEditedAt, plural } from "@/lib/format";
 import { deleteTour, type TourSummary } from "@/lib/tours-api";
 
@@ -73,7 +74,8 @@ export function TourCard({ tour, onDeleted }: { tour: TourSummary; onDeleted: (t
               {tour.title}
             </Link>
           </h2>
-          <p className="mt-0.5 text-xs text-muted-foreground tabular-nums">
+          <p className="mt-0.5 truncate text-xs text-muted-foreground tabular-nums">
+            {CATEGORY_LABELS[tour.category] ?? CATEGORY_LABELS.other} ·{" "}
             {sceneCount ? plural(sceneCount, "scene") : "No scenes yet"} ·{" "}
             <time dateTime={new Date(tour.updatedAt).toISOString()}>
               {formatEditedAt(tour.updatedAt)}

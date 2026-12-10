@@ -473,3 +473,51 @@
   opacity: 0 !important;
   pointer-events: none;
 }
+
+/* 360° product spins: the empty-state badge's orbiting dot, and the "drag to turn" hand. */
+.spin-orbit::after {
+  content: "";
+  position: absolute;
+  top: -4px;
+  left: 50%;
+  width: 8px;
+  height: 8px;
+  margin-left: -4px;
+  border-radius: 9999px;
+  background: var(--primary);
+  transform-origin: 4px calc(4px + 3.5rem);
+  animation: spin-orbit 3.2s linear infinite;
+}
+
+@media (min-width: 640px) {
+  .spin-orbit::after {
+    transform-origin: 4px calc(4px + 4rem);
+  }
+}
+
+@keyframes spin-orbit {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spin-hint-hand {
+  animation: spin-hint-hand 1.8s ease-in-out infinite;
+}
+
+@keyframes spin-hint-hand {
+  0%,
+  100% {
+    transform: translateX(-3px);
+  }
+  50% {
+    transform: translateX(3px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spin-orbit::after,
+  .spin-hint-hand {
+    animation: none;
+  }
+}

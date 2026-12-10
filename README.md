@@ -37,7 +37,7 @@ changing it.
 | `npm run build` / `npm start` | Production build and server |
 | `npm run lint` | ESLint |
 | `npm run typecheck` | Generates Next.js route types, then `tsc --noEmit` |
-| `npm test` | Vitest unit tests (geometry, store, navigation, infospots, embeds, viewer config, map, export/import, share links, SDK, wizard) |
+| `npm test` | Vitest unit tests (geometry, store, navigation, infospots, embeds, viewer config, map, export/import, share links, SDK, wizard, product spin processing) |
 
 ## Features
 
@@ -45,13 +45,15 @@ changing it.
   login (you come back to the page you asked for afterwards); the header shows your email and
   **Log out**. If the login expires, the app logs out and opens the login page.
 - **Dashboard (`/`)**: your tours (24 at a time, then **Load more tours**), with thumbnail, title,
-  scene count, last edit and a Draft badge. Each card's menu: Open editor, Open viewer, Export as
-  .zip, Delete (deleting also removes its photos). **Import tour** reads a .zip made by Export
-  (see below).
-- **Create wizard**: seven steps (Title, Address, Category, Photos, Audience, Add-ons, Review),
-  one question per screen. Enter moves forward, ▲/▼ move between steps, and completed steps in
-  the progress bar can be revisited. Photos are checked for the 2:1 panorama ratio; other images
-  become 2D scenes. **Create tour** saves a draft and opens the editor.
+  category, scene count, last edit and a Draft badge. When your tours span two or more categories,
+  chips above them (All · Real Estate 2 · …) filter the list; the filtering is done by the backend
+  (`GET /api/tours?category=`), so it covers tours not loaded yet. Each card's menu: Open editor,
+  Open viewer, Export as .zip, Delete (deleting also removes its photos). **Import tour** reads a
+  .zip made by Export (see below).
+- **Create tour**: one screen asking for a title, a category (default "Other") and, optionally,
+  photos. Photos are checked for the 2:1 panorama ratio; other images become 2D scenes.
+  **Create tour** saves a draft and opens the editor. The category can be changed later in the
+  editor under Settings › General.
 - **Start from demo tour**: downloads three panoramas of Cape Florida Light from the Photo Sphere
   Viewer demo data, uploads them to a new tour and links them both ways.
 - **Saving**: every edit shows at once and is saved to the server about a second later (the top
@@ -165,6 +167,104 @@ changing it.
 - **Developer** (editor rail): copyable SDK examples filled in with this tour's scene ids, the
   postMessage version for a page around an embed, and a list of scene ids.
 
+## 360° Product Spins
+
+A separate service next to virtual tours (the header switches between **Virtual tours** and
+**Product spins**). It shares the accounts, design system and storage, but has its own pages,
+code (`lib/spins/`, `components/spins/`) and backend tables (`spins`, `spin_media`); tours are
+untouched.
+
+> Creators can make up to 360 high-quality frames; visitors never have to download or decode all
+> of them unless they actually turn the product.
+
+- **Dashboard (`/spins`)**: your product spins (cover, frame count, storage used, source, last
+  edit, Draft badge); each card's menu: Open editor, Open viewer, Copy embed code, Delete.
+- **Create** (**New product spin**, or **From photos**), in steps:
+  1. *Pick* *Video to spin* (recommended) or *Images to spin* (8–360 photos, sorted by file name
+     with numbers in order) and a title, then **Check video / Check photos**.
+  2. *Check* (in the browser, nothing uploaded): length, resolution, measured frame rate
+     (`requestVideoFrameCallback`), the full turn, and **how many different frames the turn
+     holds** (a 30 fps clip saved as 60 fps holds half its frames; pauses hold fewer). Problems
+     that make a spin impossible (no turn, too dark, too short or long, too few different frames,
+     not a video) stop here with tips; others are warnings (incomplete turn, which needs **Use
+     it anyway**, symmetric product, several turns, repeated frames, pauses, uneven or fast turn,
+     unsteady camera, busy backdrop, small product, low resolution, duplicate or skipped photos).
+  3. *Choose the output*, each setting independent of the others:
+     - **Frame count**: 36 Basic (10°), 72 Standard (5°), 120 Smooth (3°), 180 Premium (2°),
+       360 Ultra Smooth (1°); photos also get **All photos**. Angles are nominal: frames follow
+       the measured turn, evenly spread by angle, in order, and the last joins the first. A count
+       above what the turn holds is marked (“Turn holds 218”) and gives fewer frames: frames are
+       **never duplicated** to reach a count.
+     - **Framing**: fit the product, square, or as filmed.
+     - **Resize** (off by default: frames keep their own size): width and height locked to the
+       shape, never larger than the frames' own size, at least 100 px, **Original size** to undo.
+     - **WebP quality** (10–100, default 82): higher keeps more detail and makes bigger files.
+       Applies whether resized or not; every frame is encoded once.
+     - **Estimate**: from 4 sample frames encoded with the chosen settings (cached, debounced,
+       outdated ones cancelled): frames, source and output size, resize, quality, per frame and
+       total stored. It is what the account stores, not what a visitor downloads.
+     - **Keep the original on this device** (on by default; see below).
+     - The same video or photos already made with the same settings is recognised (by a
+       fingerprint of the files plus the settings): **Open it instead**.
+  4. *Make*: one pass per frame: seek → crop and resize in one canvas draw → one WebP encode
+     (JPEG where the browser can't write WebP). Frames upload while the rest are made (4 at a
+     time, with back-pressure), with both progress bars and the newest frames shown. **Cancel**
+     stops, deletes what was uploaded (and the new spin) and goes back to the settings. Nothing
+     intermediate is written anywhere.
+  5. *Done*: actual frames, size, quality, storage, per frame, the estimate, checking and making
+     times, then **Preview and publish** (the editor).
+- **Originals** (`lib/spins/originals.ts`): the video or photos can be kept in this browser's
+  private storage (Origin Private File System), never uploaded. The editor's Frames tab shows
+  it with **Reprocess** (other frame count, size or quality without choosing the file again) and
+  **Delete** (after a warning that reprocessing will then need the file again). A new copy
+  replaces the old one only once it is complete. Deleting the spin deletes it too.
+- **Replace / Reprocess** (editor, Frames tab): makes new frames for the same spin; the published
+  spin keeps its old frames until the new ones are saved, and settings that would make the
+  same frames are refused. Old frame files are deleted when the new frames are saved.
+- **Editor (`/spins/[id]/edit`)**: a live preview (Desktop, or Mobile in a phone frame) and four
+  tabs. *Frames*: what processing did (settings, warnings, storage, time), reorder by dragging,
+  hide/show frames, set the start frame, reverse the order, Replace. *Motion*: auto-rotation
+  on/off, seconds per turn, direction, restart after the visitor stops, drag sensitivity,
+  inertia, maximum zoom. *Look*: background and accent colours, light or dark controls, which
+  controls show and where. *Share*: Published switch, link, embed code (fits the width with the
+  frames' aspect ratio, or a fixed height; the iframe loads lazily). Changes save automatically.
+- **Viewer (`/spins/[id]`) and embed (`/spins/[id]/embed`)**: a canvas viewer
+  (`lib/spins/viewer-engine.ts`) with drag/swipe to turn (with inertia), seamless looping,
+  auto-rotation, zoom (buttons, pinch, double-tap, ctrl + wheel or trackpad pinch) with panning,
+  fullscreen, keyboard control (arrows, + / −, 0, space, F). It draws in `requestAnimationFrame`
+  only while something moves, shows the nearest loaded frame while others load, stops when off
+  screen or in a hidden tab, and respects reduced motion (no inertia or auto-rotation). Vertical
+  swipes still scroll the page unless zoomed in. Visitors and embeds see only published spins;
+  the owner can open a draft.
+- **Loading** (`lib/spins/frame-loader.ts`): nothing starts until the viewer is within 300 px of
+  the screen (until then it only holds its space, so the page doesn't jump). Frames load in cumulative stages (1 → 36 → 120 → all;
+  fewer stages for fewer frames), never twice:
+  - first frame (a small copy first, then the frame);
+  - the first stage (36 frames spread evenly round the turn) once the visitor shows interest
+    (pointer over it, focus), on a good connection while it is visible, or for auto-rotation, which
+    turns through that stage rather than loading every frame;
+  - the rest only after the visitor drags, frames near the current angle and in the direction
+    of the turn first.
+  One request pool for the page (6 at once, 4 per viewer; the one being turned first). With Data
+  Saver or a 2G/3G connection the first stage waits for interest, and frames are a step smaller.
+  A missing frame (the spin was updated) reloads the spin once.
+- **Delivery** (`lib/spins/delivery.ts`): with ImageKit, frames are requested at the width the
+  viewer shows (a fixed ladder: 160, 320, 480, 640, 800, 1080, 1440, 1920, 2560 px, so the CDN
+  caches few variants) and the creator's quality, never above the size the creator made; a
+  bigger copy only for zoom or fullscreen. Local storage serves the stored frames as they are.
+- **Caching**: every frame file has its own name and never changes (served `immutable` for a
+  year); new frames get new names, and the spin's `revision` goes up. The public spin JSON is
+  `no-cache` with an ETag, so an updated spin is seen at once and its old frames are never mixed
+  with new ones.
+- **Memory**: downloaded files and decoded images are cached separately. Decoded frames
+  (ImageBitmaps at the shown width) have a budget from the device's memory (`deviceMemory` ×
+  32 MB, 48–256 MB) shared by every viewer on the page; the least useful frames are released
+  first, never the one on screen. A viewer out of sight for 8 s keeps only its current frame;
+  everything is released on unmount. (For scale: 360 decoded 800 × 800 frames would take
+  about 880 MB.)
+- **Measuring**: `window.__spinViewerStats()` in the browser console lists each viewer's frames,
+  stage, requests, bytes, decoded frames and memory, budget and variant width.
+
 ## Export and import
 
 **Export as .zip** (Share panel or a dashboard card) downloads `<tour-title>.zip`:
@@ -265,7 +365,7 @@ await tour("goToScene", "<sceneId>");
 ## How data is stored
 
 - Everything lives on the backend (PostgreSQL tables `users`, `tours`, `media`, `scenes`,
-  `hotspots`, `infospots`, and the uploaded files). `lib/api.ts` is the only code that calls it.
+  `hotspots`, `infospots`, `spins`, `spin_media`, and the uploaded files). `lib/api.ts` is the only code that calls it.
 - The login token is kept in `localStorage` (`photo-sphere:token`); `lib/auth.ts` holds the
   logged-in user.
 - An open tour lives in the Zustand store (`lib/store.ts`), so edits apply instantly.

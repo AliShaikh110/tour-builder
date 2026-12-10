@@ -1,9 +1,10 @@
 "use client";
 
-import { ArrowRight, Check, ChevronDown, ChevronUp, CornerDownLeft, LoaderCircle } from "lucide-react";
+import { ArrowRight, LoaderCircle } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useEffect, useReducer, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useReducer, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
+import { CategorySelect } from "@/components/category-select";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -11,50 +12,23 @@ import {
   DialogDescription,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Progress } from "@/components/ui/progress";
 import { errorMessage } from "@/lib/api";
 import { plural } from "@/lib/format";
 import { baseName, importImage } from "@/lib/image";
 import { useTourStore } from "@/lib/store";
 import { createTour } from "@/lib/tours-api";
-import { cn } from "@/lib/utils";
-import { StepProgress } from "./step-progress";
-import {
-  AddonsStep,
-  AddressStep,
-  AudienceStep,
-  CategoryStep,
-  PhotosStep,
-  ReviewStep,
-  TitleStep,
-} from "./steps";
-import {
-  LAST_STEP,
-  STEPS,
-  firstInvalidStep,
-  initialWizardState,
-  stepError,
-  wizardReducer,
-} from "./wizard-state";
+import { PhotoPicker } from "./photo-picker";
+import { formError, initialWizardState, wizardReducer } from "./wizard-state";
 
-/** Mounts with each step: focuses the step's main control and slides in. */
-function StepBody({ direction, children }: { direction: 1 | -1; children: ReactNode }) {
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    ref.current?.querySelector<HTMLElement>("[data-autofocus]")?.focus({ preventScroll: true });
-  }, []);
-  return (
-    <div
-      ref={ref}
-      className={cn(
-        "animate-in duration-300 ease-out fade-in motion-reduce:animate-none",
-        direction === 1 ? "slide-in-from-bottom-3" : "slide-in-from-top-3",
-      )}
-    >
-      {children}
-    </div>
-  );
-}
+const TITLE_ID = "create-tour-title";
+const ERROR_ID = "create-tour-error";
+const CATEGORY_ID = "create-tour-category";
+const CATEGORY_HINT_ID = "create-tour-category-hint";
 
+/** One screen: name the tour, pick a category, add photos, create. */
 export function CreateTourWizard({
   open,
   onOpenChange,
@@ -64,19 +38,20 @@ export function CreateTourWizard({
 }) {
   const [state, dispatch] = useReducer(wizardReducer, initialWizardState);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+  const titleRef = useRef<HTMLInputElement>(null);
   const router = useRouter();
   const addScenes = useTourStore((s) => s.addScenes);
 
   const creating = progress !== null;
-  const stepId = STEPS[state.step].id;
   const readingPhotos = state.photos.some((p) => p.status === "reading");
 
-  async function handleCreate() {
+  async function handleSubmit(event: FormEvent) {
+    event.preventDefault();
     if (creating || readingPhotos) return;
-    const invalid = firstInvalidStep(state);
-    if (invalid !== -1 || !state.category || !state.audience) {
-      dispatch({ type: "goto", step: Math.max(invalid, 0) });
-      toast.error(stepError(invalid, state) ?? "Some answers are missing.");
+    const error = formError(state);
+    if (error) {
+      dispatch({ type: "setError", error });
+      titleRef.current?.focus();
       return;
     }
 
@@ -85,14 +60,7 @@ export function CreateTourWizard({
     setProgress({ done: 0, total: photos.length });
     let tourId: string;
     try {
-      tourId = (
-        await createTour({
-          title: title || "Untitled tour",
-          category: state.category,
-          address: state.address.trim() || undefined,
-          audience: state.audience,
-        })
-      ).id;
+      tourId = (await createTour({ title, category: state.category })).id;
     } catch (error) {
       setProgress(null);
       toast.error("Couldn't create the tour", { description: errorMessage(error) });
@@ -123,135 +91,100 @@ export function CreateTourWizard({
     router.push(`/tours/${tourId}/edit`);
   }
 
-  function primaryAction() {
-    if (stepId === "review") void handleCreate();
-    else dispatch({ type: "next" });
-  }
-
-  // Enter moves forward from anywhere except buttons, links and text areas,
-  // which keep their native Enter behaviour. Choice tiles opt back in.
-  function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || creating) return;
-    const target = event.target as HTMLElement;
-    if (target instanceof HTMLTextAreaElement) return;
-    if (target.closest("button, a, [role='button']") && !target.closest("[data-enter-advances]")) {
-      return;
-    }
-    event.preventDefault();
-    primaryAction();
-  }
-
-  const primaryLabel: Record<typeof stepId, string> = {
-    title: "OK",
-    address: "OK",
-    category: "OK",
-    photos: state.photos.length ? "Continue" : "Skip, add media later",
-    audience: "OK",
-    addons: "No thanks",
-    review: "Create tour",
-  };
-
-  let body: ReactNode;
-  switch (stepId) {
-    case "title":
-      body = <TitleStep state={state} dispatch={dispatch} />;
-      break;
-    case "address":
-      body = <AddressStep state={state} dispatch={dispatch} />;
-      break;
-    case "category":
-      body = <CategoryStep state={state} dispatch={dispatch} />;
-      break;
-    case "photos":
-      body = <PhotosStep state={state} dispatch={dispatch} />;
-      break;
-    case "audience":
-      body = <AudienceStep state={state} dispatch={dispatch} />;
-      break;
-    case "addons":
-      body = <AddonsStep />;
-      break;
-    case "review":
-      body = <ReviewStep state={state} dispatch={dispatch} progress={progress} />;
-      break;
-  }
-
   return (
     <Dialog open={open} onOpenChange={(next) => !creating && onOpenChange(next)}>
       <DialogContent
         showCloseButton={!creating}
-        onKeyDown={handleKeyDown}
+        onOpenAutoFocus={(e) => {
+          e.preventDefault();
+          titleRef.current?.focus();
+        }}
         onInteractOutside={(e) => creating && e.preventDefault()}
-        className="flex max-h-[calc(100dvh-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl"
+        className="flex max-h-[calc(100dvh-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-xl"
       >
-        <div className="border-b px-5 pt-4 pb-2 sm:px-8">
-          <div className="flex items-baseline justify-between gap-3 pr-8">
-            <DialogTitle>New virtual tour</DialogTitle>
-            <span className="text-xs text-muted-foreground tabular-nums sm:hidden">
-              {state.step + 1}/{STEPS.length} · {STEPS[state.step].label}
-            </span>
+        <form onSubmit={handleSubmit} noValidate className="flex min-h-0 flex-1 flex-col">
+          <div className="border-b px-5 pt-4 pb-3 pr-12 sm:px-6">
+            <DialogTitle className="text-base">New virtual tour</DialogTitle>
+            <DialogDescription className="mt-1">
+              Name it, pick a category and add your photos. You can change everything later in the editor.
+            </DialogDescription>
           </div>
-          <DialogDescription className="sr-only">
-            Answer seven short questions to set up your tour. Press Enter to continue.
-          </DialogDescription>
-          <StepProgress
-            state={state}
-            disabled={creating}
-            onSelect={(step) => dispatch({ type: "goto", step })}
-          />
-        </div>
 
-        <div className="min-h-80 flex-1 overflow-y-auto px-5 py-6 sm:min-h-96 sm:px-8 sm:py-8">
-          <StepBody key={state.step} direction={state.direction}>
-            {body}
-          </StepBody>
-        </div>
+          <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5 sm:px-6">
+            <fieldset disabled={creating} className="min-w-0 space-y-5">
+              <div className="space-y-2">
+                <Label htmlFor={TITLE_ID}>Tour title</Label>
+                <Input
+                  ref={titleRef}
+                  id={TITLE_ID}
+                  value={state.title}
+                  onChange={(e) => dispatch({ type: "setTitle", title: e.target.value })}
+                  maxLength={120}
+                  placeholder="e.g. Riverside Campus Tour"
+                  aria-invalid={state.error ? true : undefined}
+                  aria-describedby={state.error ? ERROR_ID : undefined}
+                  autoComplete="off"
+                  className="h-11 px-3 text-base"
+                />
+                <p id={ERROR_ID} role="alert" className="min-h-5 text-sm text-destructive">
+                  {state.error}
+                </p>
+              </div>
 
-        <div className="flex items-center justify-between gap-3 border-t bg-muted/30 px-5 py-3 sm:px-8">
-          <div className="flex min-w-0 items-center gap-3">
+              <div className="space-y-2">
+                <Label htmlFor={CATEGORY_ID}>Category</Label>
+                <CategorySelect
+                  id={CATEGORY_ID}
+                  value={state.category}
+                  onChange={(category) => dispatch({ type: "setCategory", category })}
+                  aria-describedby={CATEGORY_HINT_ID}
+                  selectClassName="h-11 pl-3 text-base md:text-sm"
+                />
+                <p id={CATEGORY_HINT_ID} className="text-xs text-muted-foreground">
+                  Lets you filter your tours on the dashboard.
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                <div className="space-y-0.5">
+                  <p className="text-sm leading-none font-medium">
+                    Photos <span className="font-normal text-muted-foreground">(optional)</span>
+                  </p>
+                  <p className="pt-1 text-xs text-muted-foreground">
+                    360° panoramas (2:1 equirectangular) work best. JPG, PNG or WebP.
+                  </p>
+                </div>
+                <PhotoPicker photos={state.photos} dispatch={dispatch} disabled={creating} />
+              </div>
+            </fieldset>
+
+            {progress && progress.total > 0 && (
+              <div className="mt-5 space-y-2" aria-live="polite">
+                <p className="text-sm text-muted-foreground tabular-nums">
+                  Saving photo {Math.min(progress.done + 1, progress.total)} of {progress.total}…
+                </p>
+                <Progress value={(progress.done / progress.total) * 100} aria-label="Saving photos" />
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center justify-end gap-2 border-t bg-muted/30 px-5 py-3 sm:px-6">
             <Button
+              type="button"
+              variant="ghost"
               size="lg"
-              onClick={primaryAction}
-              disabled={creating || (stepId === "review" && readingPhotos)}
-              className="px-4"
+              disabled={creating}
+              onClick={() => onOpenChange(false)}
             >
-              {creating ? (
-                <LoaderCircle className="animate-spin" aria-hidden="true" />
-              ) : stepId === "review" ? null : (
-                <Check aria-hidden="true" />
-              )}
-              {creating ? "Creating…" : stepId === "review" && readingPhotos ? "Reading photos…" : primaryLabel[stepId]}
-              {stepId === "review" && !creating && !readingPhotos && <ArrowRight aria-hidden="true" />}
+              Cancel
             </Button>
-            <span className="hidden items-center gap-1 text-xs text-muted-foreground md:flex">
-              press
-              <kbd className="inline-flex h-5 items-center gap-1 rounded border border-border bg-background px-1.5 font-sans text-[11px] text-foreground">
-                Enter
-                <CornerDownLeft className="size-3" aria-hidden="true" />
-              </kbd>
-            </span>
-          </div>
-          <div className="flex shrink-0 gap-1">
-            <Button
-              variant="outline"
-              size="icon"
-              aria-label="Previous step"
-              disabled={state.step === 0 || creating}
-              onClick={() => dispatch({ type: "prev" })}
-            >
-              <ChevronUp />
-            </Button>
-            <Button
-              variant="outline"
-              size="icon"
-              aria-label="Next step"
-              disabled={state.step === LAST_STEP || creating}
-              onClick={() => dispatch({ type: "next" })}
-            >
-              <ChevronDown />
+            <Button type="submit" size="lg" disabled={creating || readingPhotos} className="px-4">
+              {creating && <LoaderCircle className="animate-spin" aria-hidden="true" />}
+              {creating ? "Creating…" : readingPhotos ? "Reading photos…" : "Create tour"}
+              {!creating && !readingPhotos && <ArrowRight aria-hidden="true" />}
             </Button>
           </div>
-        </div>
+        </form>
       </DialogContent>
     </Dialog>
   );

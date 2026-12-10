@@ -1,12 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
-  LAST_STEP,
-  firstInvalidStep,
+  formError,
   initialWizardState,
-  isStepComplete,
-  isStepReachable,
   wizardReducer,
   type WizardAction,
+  type WizardPhoto,
   type WizardState,
 } from "../wizard-state";
 
@@ -14,52 +12,41 @@ function run(...actions: WizardAction[]): WizardState {
   return actions.reduce(wizardReducer, initialWizardState);
 }
 
-describe("wizard navigation", () => {
-  it("won't leave the title step without a title", () => {
-    const state = run({ type: "next" });
-    expect(state.step).toBe(0);
-    expect(state.error).toMatch(/title/i);
-    expect(run({ type: "next" }, { type: "setTitle", title: "x" }).error).toBeNull();
+function photo(id: string): WizardPhoto {
+  return { id, file: new File([], `${id}.jpg`), status: "reading" };
+}
+
+describe("create tour form", () => {
+  it("needs a title, nothing else", () => {
+    expect(formError(initialWizardState)).toMatch(/title/i);
+    expect(formError(run({ type: "setTitle", title: "   " }))).toMatch(/title/i);
+    expect(formError(run({ type: "setTitle", title: "Campus" }))).toBeNull();
   });
 
-  it("skips the optional address and requires a category", () => {
-    const state = run({ type: "setTitle", title: "Campus" }, { type: "next" }, { type: "next" }, { type: "next" });
-    expect(state.step).toBe(2);
-    expect(state.error).toMatch(/category/i);
+  it("starts as Other and keeps the category picked", () => {
+    expect(initialWizardState.category).toBe("other");
+    const state = run({ type: "setCategory", category: "real-estate" });
+    expect(state.category).toBe("real-estate");
+    expect(wizardReducer(state, { type: "reset" }).category).toBe("other");
   });
 
-  it("walks to review and ticks completed steps", () => {
-    const state = run(
-      { type: "setTitle", title: "Campus" },
-      { type: "next" },
-      { type: "next" },
-      { type: "setCategory", category: "education" },
-      { type: "next" },
-      { type: "next" },
-      { type: "setAudience", audience: "client" },
-      { type: "next" },
-      { type: "next" },
-    );
-    expect(state.step).toBe(LAST_STEP);
-    expect(firstInvalidStep(state)).toBe(-1);
-    expect([0, 1, 2, 3, 4, 5].every((i) => isStepComplete(i, state))).toBe(true);
-    expect(isStepComplete(LAST_STEP, state)).toBe(false);
+  it("clears the error once the title changes", () => {
+    const state = run({ type: "setError", error: "Give your tour a title to continue." });
+    expect(state.error).not.toBeNull();
+    expect(wizardReducer(state, { type: "setTitle", title: "C" }).error).toBeNull();
   });
 
-  it("only jumps to visited steps whose earlier answers are valid", () => {
-    let state = run({ type: "setTitle", title: "Campus" }, { type: "next" }, { type: "next" });
-    expect(isStepReachable(1, state)).toBe(true);
-    expect(isStepReachable(3, state)).toBe(false);
-    expect(wizardReducer(state, { type: "goto", step: 5 }).step).toBe(2);
-
-    state = wizardReducer(state, { type: "goto", step: 0 });
-    expect(state).toMatchObject({ step: 0, direction: -1 });
-    state = wizardReducer(state, { type: "setTitle", title: "" });
-    expect(isStepReachable(2, state)).toBe(false);
+  it("adds, updates and removes photos", () => {
+    let state = run({ type: "addPhotos", photos: [photo("a"), photo("b")] });
+    state = wizardReducer(state, { type: "updatePhoto", id: "a", patch: { status: "ready", width: 4000, height: 2000 } });
+    expect(state.photos[0]).toMatchObject({ status: "ready", width: 4000, height: 2000 });
+    expect(state.photos[1].status).toBe("reading");
+    state = wizardReducer(state, { type: "removePhoto", id: "b" });
+    expect(state.photos.map((p) => p.id)).toEqual(["a"]);
   });
 
-  it("resets to the first step", () => {
-    const state = run({ type: "setTitle", title: "Campus" }, { type: "next" }, { type: "reset" });
+  it("resets to an empty form", () => {
+    const state = run({ type: "setTitle", title: "Campus" }, { type: "addPhotos", photos: [photo("a")] }, { type: "reset" });
     expect(state).toEqual(initialWizardState);
   });
 });
