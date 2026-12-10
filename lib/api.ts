@@ -60,6 +60,8 @@ interface RequestOptions {
   auth?: boolean;
   /** false: on 401 just forget the token instead of going to the login page. */
   redirectOn401?: boolean;
+  /** Cancels the request (the promise then rejects with the abort reason). */
+  signal?: AbortSignal;
 }
 
 /** Forgets the login and opens the login page, coming back here afterwards. */
@@ -89,8 +91,9 @@ export async function api<T = unknown>(path: string, options: RequestOptions = {
 
   let response: Response;
   try {
-    response = await fetch(`${API_URL}/api${path}`, { method: options.method ?? "GET", headers, body });
-  } catch {
+    response = await fetch(`${API_URL}/api${path}`, { method: options.method ?? "GET", headers, body, signal: options.signal });
+  } catch (error) {
+    if (options.signal?.aborted) throw options.signal.reason ?? error;
     throw new ApiError(0, "Can't reach the server. Check your connection, or that the backend is running.");
   }
 

@@ -23,6 +23,7 @@ import { createFilledTour, fetchTours, type CategoryCounts, type TourSummary } f
 import type { TourCategory } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { GlobeArt } from "./globe-art";
+import { ServiceNav } from "./service-nav";
 import { TourCard } from "./tour-card";
 
 const PAGE_SIZE = 24;
@@ -33,7 +34,10 @@ export function DashboardHeader() {
   return (
     <header className="sticky top-0 z-30 border-b bg-background/90 backdrop-blur-md">
       <div className="mx-auto flex h-14 w-full max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
-        <Logo />
+        <div className="flex min-w-0 items-center gap-5">
+          <Logo />
+          {user && <ServiceNav className="hidden sm:flex" />}
+        </div>
         {user && (
           <div className="flex min-w-0 items-center gap-2">
             {user.role === "admin" && <Badge variant="secondary">Admin</Badge>}
@@ -45,6 +49,11 @@ export function DashboardHeader() {
           </div>
         )}
       </div>
+      {user && (
+        <div className="flex justify-center border-t px-4 py-1.5 sm:hidden">
+          <ServiceNav />
+        </div>
+      )}
     </header>
   );
 }
