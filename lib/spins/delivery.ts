@@ -38,13 +38,44 @@ export function smallFrameUrl(full: string, preview: string | null | undefined, 
   return preview || full;
 }
 
-/** The network as the browser reports it (Chrome, Edge, Android): slow or data-saving connections load less. */
+/**
+ * The network as the browser reports it (Chrome, Edge, Android: Data Saver and the connection's
+ * speed; browsers with `prefers-reduced-data`): slow or data-saving connections load less.
+ */
 export function networkInfo(): { saveData: boolean; slow: boolean; effectiveType: string | null } {
   const connection = (globalThis.navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } } | undefined)?.connection;
   const effectiveType = connection?.effectiveType ?? null;
+  const reducedData = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-data: reduce)").matches;
   return {
-    saveData: Boolean(connection?.saveData),
+    saveData: Boolean(connection?.saveData) || reducedData,
     slow: effectiveType === "slow-2g" || effectiveType === "2g" || effectiveType === "3g",
     effectiveType,
   };
+}
+
+/**
+ * The start frame as an <img> the server can render before any script runs: the browser picks
+ * the width it needs from `srcSet` (the CDN's ladder up to the stored size, or the stored preview
+ * and file), at the width the frame is shown in a viewer that fills the window (an embed).
+ */
+export interface PosterSources {
+  src: string;
+  srcSet: string;
+  sizes: string;
+}
+
+export function posterSources(frame: { full: string; thumb: string | null }, size: { width: number; height: number }, quality: number): PosterSources {
+  const aspect = size.width > 0 && size.height > 0 ? size.width / size.height : 1;
+  const sizes = `min(100vw, calc(100vh * ${Math.round(aspect * 10000) / 10000}))`;
+  if (resizesOnDelivery(frame.full)) {
+    const widths = WIDTH_LADDER.filter((w) => w < size.width * 0.9);
+    const srcSet = [...widths.map((w) => `${variantUrl(frame.full, w, quality)} ${w}w`), `${frame.full} ${size.width}w`].join(", ");
+    const src = widths.includes(480) ? variantUrl(frame.full, 480, quality) : frame.full;
+    return { src, srcSet, sizes };
+  }
+  if (frame.thumb) {
+    const thumbWidth = size.width >= size.height ? Math.min(size.width, 480) : Math.round((Math.min(size.height, 480) * size.width) / size.height);
+    return { src: frame.thumb, srcSet: `${frame.thumb} ${thumbWidth}w, ${frame.full} ${size.width}w`, sizes };
+  }
+  return { src: frame.full, srcSet: `${frame.full} ${size.width}w`, sizes };
 }

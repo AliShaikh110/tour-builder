@@ -2,6 +2,7 @@
 
 import { Hand, Maximize, Minimize, Pause, Play, ZoomIn, ZoomOut, type LucideIcon } from "lucide-react";
 import { useEffect, useImperativeHandle, useRef, useState, type CSSProperties, type KeyboardEvent, type Ref } from "react";
+import type { PosterSources } from "@/lib/spins/delivery";
 import { SpinEngine, type EngineFrame, type EngineState } from "@/lib/spins/viewer-engine";
 import type { SpinSettings } from "@/lib/spins/types";
 import { cn } from "@/lib/utils";
@@ -67,6 +68,8 @@ export function SpinViewer({
   className,
   onFrameChange,
   onMissing,
+  poster,
+  eager = false,
   ref,
 }: {
   frames: EngineFrame[];
@@ -81,6 +84,16 @@ export function SpinViewer({
   onFrameChange?: (index: number) => void;
   /** A frame's file is gone: the spin was changed since it was loaded. */
   onMissing?: () => void;
+  /**
+   * The start frame as a plain <img>, in the server's HTML: on screen before any script runs, and
+   * then the viewer's first frame (it isn't downloaded again).
+   */
+  poster?: PosterSources | null;
+  /**
+   * Start at once instead of when near the screen. For embeds: the <iframe> is already loaded
+   * lazily by the host page, and inside another site's iframe the "near" margin isn't applied.
+   */
+  eager?: boolean;
   ref?: Ref<SpinViewerHandle>;
 }) {
   const wrapperRef = useRef<HTMLDivElement>(null);
@@ -88,7 +101,8 @@ export function SpinViewer({
   const engineRef = useRef<SpinEngine | null>(null);
   const [state, setState] = useState<EngineState>(EMPTY_STATE);
   const [fullscreen, setFullscreen] = useState<"off" | "native" | "fallback">("off");
-  const [near, setNear] = useState(false);
+  const [near, setNear] = useState(eager);
+  const posterRef = useRef<HTMLImageElement>(null);
   const onFrameChangeRef = useRef(onFrameChange);
   const onMissingRef = useRef(onMissing);
   // What the engine starts with; later changes reach it through update() below.
@@ -103,7 +117,7 @@ export function SpinViewer({
   // Nothing loads until the viewer is near the screen (several embeds down a page start one by one).
   useEffect(() => {
     const wrapper = wrapperRef.current;
-    if (!wrapper) return;
+    if (!wrapper || eager) return;
     const observer = new IntersectionObserver(
       ([entry]) => {
         if (!entry.isIntersecting) return;
@@ -114,13 +128,13 @@ export function SpinViewer({
     );
     observer.observe(wrapper);
     return () => observer.disconnect();
-  }, []);
+  }, [eager]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !near) return;
     let lastFrame = -1;
-    const engine = new SpinEngine(canvas, { ...options.current, onMissing: () => onMissingRef.current?.() }, (next) => {
+    const engine = new SpinEngine(canvas, { ...options.current, poster: posterRef.current, onMissing: () => onMissingRef.current?.() }, (next) => {
       setState(next);
       if (next.frame !== lastFrame) {
         lastFrame = next.frame;
@@ -214,8 +228,26 @@ export function SpinViewer({
     >
       <canvas ref={canvasRef} className="block size-full cursor-grab" aria-hidden="true" />
 
-      {/* Until the first frame is on screen. */}
-      {!state.ready && !state.failed && frames.length > 0 && (
+      {/* The start frame from the server's HTML, until the viewer draws it (the same picture, in the same place). */}
+      {poster && !state.ready && !state.failed && (
+        // A plain <img> on purpose: next/image would send it through this app's image optimiser instead of the CDN.
+        // eslint-disable-next-line @next/next/no-img-element
+        <img
+          ref={posterRef}
+          src={poster.src}
+          srcSet={poster.srcSet}
+          sizes={poster.sizes}
+          alt=""
+          aria-hidden="true"
+          fetchPriority="high"
+          decoding="async"
+          draggable={false}
+          className="pointer-events-none absolute inset-0 size-full object-contain"
+        />
+      )}
+
+      {/* Until the first frame is on screen (with no poster to show meanwhile). */}
+      {!poster && !state.ready && !state.failed && frames.length > 0 && (
         <div className="pointer-events-none absolute inset-0 grid place-items-center" aria-live="polite">
           <div className={cn("flex flex-col items-center gap-3 text-xs font-medium", light ? "text-black/55" : "text-white/70")}>
             <span

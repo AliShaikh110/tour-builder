@@ -4,12 +4,15 @@ import { ladderWidth, networkInfo, resizesOnDelivery, variantUrl } from "./deliv
 // downloaded, nor all decoded, for a visitor who doesn't need it.
 //
 // Downloading happens in stages that add up (1 → 36 → 120 → all, fewer stages for fewer frames):
-//   - the frame on screen first (a small copy, then one the size it is shown);
+//   - the frame on screen first (the server-rendered poster when there is one, else a small
+//     copy, then one the size it is shown);
 //   - then frames spread evenly round the turn, so the first drag already turns all the way
-//     round: only once the viewer is on screen, and without interaction only while that is not
-//     every frame (or when the spin turns by itself);
-//   - the rest once the visitor turns it: frames near the one on screen and ahead in the
-//     direction of turning first, then the next stage spread round the turn.
+//     round: only once the viewer is on screen, and the visitor shows interest (pointer over it,
+//     focus, a tap) or the spin turns by itself;
+//   - once the visitor turns it (a real horizontal drag, not a page scroll): the frames next to
+//     the one on screen, ahead in the direction of turning first (more the faster it turns);
+//   - the next stages only as the visitor keeps turning: 120 after a quarter turn, every frame
+//     after a whole turn. Data Saver and slow connections stop at 120.
 // A frame from an earlier stage is never downloaded again, and the viewer always draws the
 // nearest frame it has, so every stage only makes the turn smoother: never a jump or a blank.
 //
@@ -47,17 +50,51 @@ export interface LoaderStats {
   variantWidth: number | null;
   interacted: boolean;
   visible: boolean;
+  /** How much of a turn the visitor has turned by hand. */
+  turned: number;
+  /** Requests stopped because the viewer went out of sight. */
+  aborted: number;
+  /** Downloaded files kept, and how much may be kept. */
+  downloadBytes: number;
+  downloadBudgetBytes: number;
+  /** The server-rendered poster served as the first frame. */
+  posterUsed: boolean;
+  /** Inside an <iframe>, and on a data-saving or slow connection. */
+  iframe: boolean;
+  saver: boolean;
 }
 
 const MAX_REQUESTS = 6;
 const MAX_REQUESTS_PER_VIEWER = 4;
 const MAX_DECODES = 2;
 const STAGE_SIZES = [1, 36, 120];
+/** How much of a turn the visitor must have turned (by hand) for each stage after the first: 120 frames, then every frame. */
+const STAGE_TURNS = [0, 0, 0.25, 1];
+/** Data Saver and slow connections never go past this many frames. */
+const SAVER_MAX_FRAMES = 120;
 /** A small copy of the frame on screen, shown first while its full-size one loads. */
 const QUICK_WIDTH = 320;
-/** Frames kept decoded near the one on screen: ahead in the turning direction, and behind it. */
-const WINDOW_AHEAD = 8;
-const WINDOW_BEHIND = 4;
+/** Frames loaded next to the one on screen once the visitor turns it: ahead (more the faster it turns), and behind. */
+const NEAR_AHEAD_MIN = 6;
+const NEAR_AHEAD_MAX = 24;
+const NEAR_BEHIND = 3;
+/** Seconds of turning at the current speed to load ahead. */
+const LOOKAHEAD_SECONDS = 0.35;
+const SAVER_NEAR_AHEAD = 4;
+const SAVER_NEAR_BEHIND = 2;
+/**
+ * The formats asked for. ImageKit picks a resized copy's format from Accept, and fetch() sends a
+ * bare wildcard (any type), which gets JPEG: about 1.6 times the bytes of WebP. WebP decodes in every browser that
+ * runs the viewer (the stored frames are WebP) and faster than AVIF, which matters when frames
+ * are decoded quickly while turning. (A CORS-safelisted header: no preflight request.)
+ */
+const FRAME_ACCEPT = "image/webp,*/*;q=0.8";
+/** A spin that turns by itself loads its first stage once it has been on screen this long (ms). */
+const AUTOPLAY_DWELL_MS = 600;
+/** With Data Saver, frames next to the one on screen load only below this speed (frames a second). */
+const SAVER_SLOW_FPS = 12;
+/** How long to wait for the server-rendered poster before loading the first frame anyway. */
+const POSTER_WAIT_MS = 4000;
 /** Offscreen (or in a hidden tab) this long: decoded frames other than the one on screen are freed. */
 const TRIM_AFTER_MS = 8000;
 const MiB = 1024 * 1024;
@@ -71,18 +108,85 @@ export function evenlySpread(n: number, count: number, start: number): number[] 
   return [...out];
 }
 
+/**
+ * The frames of each stage, each stage holding the ones before it: the start frame, then 36
+ * spread evenly round the turn, then the widest gaps filled in until there are 120, then all.
+ * So the stages really add up to 1, 36, 120 and n files.
+ */
+export function nestedStages(n: number, sizes: number[], start: number): number[][] {
+  if (!n) return sizes.map(() => []);
+  const chosen = new Set<number>([mod(start, n)]);
+  const stages: number[][] = [];
+  for (const [s, size] of sizes.entries()) {
+    if (s === 1) for (const i of evenlySpread(n, size, start)) chosen.add(i);
+    // Fill the widest gaps (between neighbours round the circle) until the stage has `size` frames:
+    // every gap of the widest width gets its middle filled before narrower ones, so spacing stays even.
+    while (chosen.size < Math.min(size, n)) {
+      const sorted = [...chosen].sort((a, b) => mod(a - start, n) - mod(b - start, n));
+      const gaps = sorted.map((from, k) => ({ from, gap: mod(sorted[(k + 1) % sorted.length] - from, n) || n }));
+      const widest = Math.max(...gaps.map((g) => g.gap));
+      if (widest < 2) break;
+      for (const { from, gap } of gaps) {
+        if (chosen.size >= Math.min(size, n)) break;
+        if (gap === widest) chosen.add(mod(from + Math.floor(gap / 2), n));
+      }
+    }
+    stages.push([...chosen]);
+  }
+  return stages;
+}
+
 /** How many frames each stage adds up to, for a spin of `n` frames: 1, 36, 120 (those below n), then n. */
 export function stageSizes(n: number): number[] {
   if (n <= 1) return [n];
   return [...STAGE_SIZES.filter((s) => s < n), n];
 }
 
-/** Bytes of decoded frames a device can spare for one page's spins. */
-export function decodedBudget(): number {
+export interface DeviceInfo {
+  /** navigator.deviceMemory (Chrome, Edge, Android), in GB. */
+  memoryGB: number | undefined;
+  /** A touch screen: a phone or tablet when the memory isn't reported (Safari, Firefox). */
+  coarse: boolean;
+  /** Inside an <iframe> (an embed on another site): one of maybe several spins on the host page. */
+  iframe: boolean;
+}
+
+export function deviceInfo(): DeviceInfo {
   const memory = (globalThis.navigator as Navigator & { deviceMemory?: number } | undefined)?.deviceMemory;
   const coarse = typeof matchMedia !== "undefined" && matchMedia("(pointer: coarse)").matches;
-  const gigabytes = memory ?? (coarse ? 3 : 8);
-  return Math.max(48 * MiB, Math.min(256 * MiB, gigabytes * 32 * MiB));
+  let iframe = false;
+  try {
+    iframe = typeof window !== "undefined" && window.self !== window.top;
+  } catch {
+    iframe = true;
+  }
+  return { memoryGB: memory, coarse, iframe };
+}
+
+/**
+ * What a device can spare for one document's spins: decoded frames (width × height × 4 bytes
+ * each) and downloaded files. An embed gets half, as each embed on a host page is a document of
+ * its own and they don't share one budget.
+ */
+export function budgetsFor({ memoryGB, coarse, iframe }: DeviceInfo): { decoded: number; downloads: number } {
+  const gigabytes = memoryGB ?? (coarse ? 3 : 8);
+  let decoded = Math.max(48 * MiB, Math.min(256 * MiB, gigabytes * 32 * MiB));
+  let downloads = Math.max(24 * MiB, Math.min(96 * MiB, gigabytes * 12 * MiB));
+  if (iframe) {
+    decoded = Math.max(32 * MiB, decoded / 2);
+    downloads = Math.max(16 * MiB, downloads / 2);
+  }
+  return { decoded, downloads };
+}
+
+/** Bytes of decoded frames a device can spare for one page's spins. */
+export function decodedBudget(): number {
+  return budgetsFor(deviceInfo()).decoded;
+}
+
+/** Bytes of downloaded files one viewer keeps (the browser's cache has them too). */
+export function downloadBudget(): number {
+  return budgetsFor(deviceInfo()).downloads;
 }
 
 // ---------------------------------------------------------------------------
@@ -133,6 +237,12 @@ if (typeof document !== "undefined") {
     for (const loader of loaders) loader.pageShown(document.visibilityState !== "hidden");
     kick();
   });
+  // Data Saver switched on or off, or the connection got slower or faster.
+  const connection = (navigator as Navigator & { connection?: EventTarget }).connection;
+  connection?.addEventListener?.("change", () => {
+    for (const loader of loaders) loader.networkChanged();
+    kick();
+  });
 }
 
 /** Each loader's share of the decoded-frame budget: visible viewers get more. */
@@ -154,10 +264,31 @@ if (typeof window !== "undefined") {
 
 class MissingFile extends Error {}
 
+/**
+ * The pixel width of the file an <img> shows. With srcset and sizes, naturalWidth is scaled by the
+ * chosen file's density (a 619 px file shown 366 px wide reads 366), so the file's "w" is used.
+ */
+export function shownFileWidth(element: HTMLImageElement): number {
+  const shown = element.currentSrc || element.src;
+  // Candidates are separated by a comma and a space (ImageKit's URLs have commas of their own).
+  for (const candidate of (element.srcset || "").split(/,\s+/)) {
+    const [src, descriptor] = candidate.trim().split(/\s+/);
+    if (!src || !descriptor?.endsWith("w")) continue;
+    try {
+      if (new URL(src, document.baseURI).href === shown) return Number.parseInt(descriptor, 10) || element.naturalWidth;
+    } catch {
+      // Not a URL: not the one shown.
+    }
+  }
+  return element.naturalWidth;
+}
+
 interface Download {
   /** Which frame (its stored file), so a decoded copy is found again after reordering. */
   key: string;
   blob: Blob | null;
+  /** An image already on the page (the poster), decoded from instead of a download. */
+  element?: HTMLImageElement;
   bytes: number;
   /** Width the file has: a CDN copy's width, the preview's, or the stored frame's. */
   width: number;
@@ -180,12 +311,16 @@ export interface FrameLoaderOptions {
   /** WebP quality of the stored frames (CDN copies use the same). */
   quality: number;
   startIndex: number;
-  /** The spin turns by itself: the first stage loads as soon as it is on screen. */
+  /** The spin turns by itself: the first stage loads once it has been on screen for a moment. */
   autoplay: boolean;
+  /** How long a spin that turns by itself must be on screen before its first stage loads (ms). */
+  dwellMs?: number;
   /** A frame became drawable. */
   onReady: () => void;
   /** A frame's file is gone (the spin was changed since it was opened). */
   onMissing?: () => void;
+  /** The start frame as a server-rendered <img>: used as the first frame instead of downloading it again. */
+  poster?: HTMLImageElement | null;
 }
 
 export class FrameLoader {
@@ -197,6 +332,10 @@ export class FrameLoader {
   private quality: number;
   private start = 0;
   private autoplay: boolean;
+  private readonly dwellMs: number;
+  /** When it last came on screen (performance.now()). */
+  private visibleSince = 0;
+  private dwellTimer: ReturnType<typeof setTimeout> | null = null;
   private onReady: () => void;
   private onMissing?: () => void;
   private cdn = false;
@@ -234,17 +373,25 @@ export class FrameLoader {
   private missingReported = false;
   private useImages = false;
   private networkErrors = 0;
-  private counters = { requests: 0, failed: 0, bytes: 0 };
+  private counters = { requests: 0, failed: 0, bytes: 0, aborted: 0 };
+  /** Turns the visitor has turned by hand (0.25: a quarter turn), and their latest moves (for the speed). */
+  private turned = 0;
+  private recent: { t: number; frames: number }[] = [];
+  private posterState: "none" | "pending" | "used" | "failed" = "none";
+  /** The last width given to setDisplayWidth, to work it out again when the network changes. */
+  private shownPixels = 0;
 
   constructor(options: FrameLoaderOptions) {
     this.width = options.width;
     this.height = options.height;
     this.quality = options.quality;
     this.autoplay = options.autoplay;
+    this.dwellMs = options.dwellMs ?? AUTOPLAY_DWELL_MS;
     this.onReady = options.onReady;
     this.onMissing = options.onMissing;
     this.setFrames(options.frames, options.startIndex, options.autoplay);
     loaders.add(this);
+    if (options.poster) this.adoptPoster(options.poster);
   }
 
   // ---------------------------------------------------------------------------
@@ -260,7 +407,7 @@ export class FrameLoader {
     this.start = n ? mod(startIndex, n) : 0;
     this.position = this.start;
     this.sizes = stageSizes(n);
-    this.stages = this.sizes.map((size) => evenlySpread(n, size, this.start));
+    this.stages = nestedStages(n, this.sizes, this.start);
     // Files of frames no longer in the spin aren't wanted any more.
     for (const [url, controller] of this.inFlight) {
       if (!this.keyIndex.has(this.keyOfUrl(url) ?? "")) controller.abort();
@@ -274,9 +421,17 @@ export class FrameLoader {
     this.quality = quality;
   }
 
-  /** The frame on screen, and which way the turn is going. */
-  setPosition(index: number, direction: 1 | -1): void {
+  /** The frame on screen, and which way the turn is going; `byVisitor`: turned by hand, not by itself. */
+  setPosition(index: number, direction: 1 | -1, byVisitor = false): void {
     if (index === this.position && direction === this.direction) return;
+    const n = this.frames.length;
+    if (byVisitor && this.interacted && n) {
+      const step = Math.abs(index - this.position);
+      const frames = Math.min(step, n - step);
+      this.turned += frames / n;
+      this.recent.push({ t: performance.now(), frames });
+      if (this.recent.length > 64) this.recent.shift();
+    }
     this.position = index;
     this.direction = direction;
     kick();
@@ -285,6 +440,7 @@ export class FrameLoader {
 
   /** The frame is drawn `pixels` wide (CSS pixels × device pixel ratio). */
   setDisplayWidth(pixels: number): void {
+    this.shownPixels = pixels;
     const { saveData, slow } = networkInfo();
     // Slow or data-saving connections get sharp-enough frames rather than the sharpest.
     this.needed = Math.round(saveData || slow ? pixels * 0.66 : pixels);
@@ -313,8 +469,16 @@ export class FrameLoader {
   setVisible(visible: boolean): void {
     if (visible === this.visible) return;
     this.visible = visible;
+    if (this.dwellTimer) clearTimeout(this.dwellTimer);
+    this.dwellTimer = null;
+    if (visible) {
+      this.visibleSince = performance.now();
+      // Turning by itself: its first frames once it has stayed on screen (checked again then).
+      if (this.autoplay) this.dwellTimer = setTimeout(kick, this.dwellMs + 10);
+    }
     this.scheduleTrim();
     if (visible) this.pumpDecodes();
+    else this.abortOutOfSight();
     kick();
   }
 
@@ -322,9 +486,16 @@ export class FrameLoader {
     this.pageVisible = visible;
     this.scheduleTrim();
     if (visible) this.pumpDecodes();
+    else this.abortOutOfSight();
   }
 
-  /** The visitor turned, zoomed or pressed play: everything may load now. */
+  /** The connection changed (Data Saver, speed): sizes and stages follow. */
+  networkChanged(): void {
+    if (this.shownPixels > 0) this.setDisplayWidth(this.shownPixels);
+    kick();
+  }
+
+  /** The visitor turned it by hand (or zoomed): the frames near the one on screen load, and the next stages as the turning goes on. */
   interact(): void {
     if (this.interacted) return;
     this.interacted = true;
@@ -342,6 +513,7 @@ export class FrameLoader {
     this.destroyed = true;
     loaders.delete(this);
     if (this.trimTimer) clearTimeout(this.trimTimer);
+    if (this.dwellTimer) clearTimeout(this.dwellTimer);
     for (const controller of this.inFlight.values()) controller.abort();
     this.inFlight.clear();
     for (const entry of this.decoded.values()) entry.image.close();
@@ -412,6 +584,13 @@ export class FrameLoader {
       variantWidth: this.variant ?? null,
       interacted: this.interacted,
       visible: this.visible,
+      turned: Math.round(this.turned * 100) / 100,
+      aborted: this.counters.aborted,
+      downloadBytes: this.downloadBytes(),
+      downloadBudgetBytes: Math.round(downloadBudget()),
+      posterUsed: this.posterState === "used",
+      iframe: deviceInfo().iframe,
+      saver: this.saver(),
     };
   }
 
@@ -500,18 +679,38 @@ export class FrameLoader {
   // What to download, in order
   // ---------------------------------------------------------------------------
 
+  /** A data-saving or slow connection (or a browser asked for less data): load as little as will do. */
+  private saver(): boolean {
+    const { saveData, slow } = networkInfo();
+    return saveData || slow;
+  }
+
   /** How far through the stages loading may go now. */
   private level(): number {
     const last = this.sizes.length - 1;
-    if (this.interacted) return last;
-    if (!this.visible || !this.pageVisible) return 0;
-    // Without interaction: the first spread of frames, but never every frame unless it turns by itself.
     const first = Math.min(1, last);
-    if (this.autoplay) return first;
-    const { saveData, slow } = networkInfo();
-    const allowed = this.intent || (!saveData && !slow && this.downloads.size > 0);
-    if (!allowed) return 0;
-    return first === last && !this.intent ? 0 : first;
+    if (this.interacted) {
+      // The next stages only as the visitor keeps turning it.
+      let level = first;
+      for (let s = 2; s <= last; s++) if (this.turned >= STAGE_TURNS[Math.min(s, STAGE_TURNS.length - 1)]) level = s;
+      return Math.min(level, this.saver() ? this.saverCap() : last);
+    }
+    if (!this.visible || !this.pageVisible) return 0;
+    // Without interaction: only the first frame (the poster) until the visitor shows interest
+    // (pointer over it, focus, a tap); a spin that turns by itself needs its first spread to turn.
+    if (this.intent) return first;
+    // Turning by itself, once it has stayed on screen a moment: a visitor scrolling past doesn't pay for it.
+    if (this.autoplay && !this.saver() && performance.now() - this.visibleSince >= this.dwellMs) return first;
+    return 0;
+  }
+
+  /** The last stage of at most SAVER_MAX_FRAMES frames. */
+  private saverCap(): number {
+    let cap = Math.min(1, this.sizes.length - 1);
+    this.sizes.forEach((size, s) => {
+      if (size <= SAVER_MAX_FRAMES) cap = Math.max(cap, s);
+    });
+    return cap;
   }
 
   /** The frame loading centres on: the one on screen after an interaction, the start frame before. */
@@ -519,10 +718,39 @@ export class FrameLoader {
     return this.interacted ? this.position : this.start;
   }
 
+  /** How fast the visitor is turning it, in frames a second (over the last 0.4 s). */
+  private speed(): number {
+    const now = performance.now();
+    while (this.recent.length && now - this.recent[0].t > 400) this.recent.shift();
+    if (!this.recent.length) return 0;
+    const frames = this.recent.reduce((sum, move) => sum + move.frames, 0);
+    return (frames * 1000) / Math.max(100, now - this.recent[0].t);
+  }
+
+  /** The frames next to `current` worth having once the visitor turns it: the first few ahead, then the rest. */
+  private nearFrames(current: number): { first: number[]; rest: number[] } {
+    const n = this.frames.length;
+    const saver = this.saver();
+    // Data Saver: the frames in between only where the visitor slows down to look; turning fast,
+    // the stages loaded so far stand in.
+    if (saver && this.speed() > SAVER_SLOW_FPS) return { first: [], rest: [] };
+    const wantedAhead = saver ? SAVER_NEAR_AHEAD : Math.min(NEAR_AHEAD_MAX, Math.max(NEAR_AHEAD_MIN, Math.round(this.speed() * LOOKAHEAD_SECONDS)));
+    const ahead = Math.min(wantedAhead, Math.max(0, n - 1));
+    const behind = Math.min(saver ? SAVER_NEAR_BEHIND : NEAR_BEHIND, Math.max(0, n - 1 - ahead));
+    const front = Array.from({ length: ahead }, (_, k) => mod(current + (k + 1) * this.direction, n));
+    const back = Array.from({ length: behind }, (_, k) => mod(current - (k + 1) * this.direction, n));
+    return { first: front.slice(0, 3), rest: [...front.slice(3), ...back] };
+  }
+
   private wantedFrames(): Set<number> {
-    const set = new Set<number>([this.focus()]);
+    const current = this.focus();
+    const set = new Set<number>([current]);
     const level = this.level();
     for (let s = 0; s <= level && s < this.stages.length; s++) for (const i of this.stages[s]) set.add(i);
+    if (this.interacted && this.frames.length) {
+      const near = this.nearFrames(current);
+      for (const i of [...near.first, ...near.rest]) set.add(i);
+    }
     return set;
   }
 
@@ -533,9 +761,34 @@ export class FrameLoader {
     return Math.min(ahead, (n - ahead) * 1.6);
   }
 
+  private byDistance(frames: number[]): number[] {
+    return [...frames].sort((a, b) => this.distance(a) - this.distance(b));
+  }
+
   private hasDownload(i: number): boolean {
     const frame = this.frames[i];
     return Boolean(frame && this.downloadsOf.get(frame.full)?.size);
+  }
+
+  /** The width a frame's file should have now (the CDN copy asked for, or the preview or stored file). */
+  private targetWidth(): number {
+    if (this.cdn) return Math.min(this.width, this.variant ?? this.width);
+    const previewEnough = this.neededMax > 0 && this.neededMax <= this.thumbWidth() * 1.15;
+    return previewEnough ? this.thumbWidth() : this.width;
+  }
+
+  /** Frame `i` has a file about as wide as needed (the poster may be one: then it isn't fetched again). */
+  private sharpEnough(i: number): boolean {
+    const frame = this.frames[i];
+    if (!frame) return true;
+    const target = this.targetWidth();
+    for (const url of this.downloadsOf.get(frame.full) ?? []) if ((this.downloads.get(url)?.width ?? 0) >= target * 0.9) return true;
+    return false;
+  }
+
+  /** Frame `i`'s file at the size shown, unless it has one already. */
+  private *need(i: number): Generator<string> {
+    if (!this.sharpEnough(i)) yield this.baseUrl(i);
   }
 
   /** Every file wanted now, most important first. */
@@ -545,30 +798,29 @@ export class FrameLoader {
     // The frame on screen comes first once the visitor turns it. Turning by itself it doesn't: the
     // spread of the first stage stands in, so a visitor who only watches never loads every frame.
     const current = this.focus();
-    // A quick small copy first, only before anything is on screen (later the nearest frame stands in).
-    if (this.downloads.size === 0) {
+    // A quick small copy first, only before anything is on screen and when there is no poster.
+    if (this.downloads.size === 0 && (this.posterState === "none" || this.posterState === "failed")) {
       const quick = this.quickUrl(current);
       if (quick) yield quick;
     }
-    yield this.baseUrl(current);
+    // Data Saver, turning fast: the frame on screen now is passed before it would arrive.
+    const rushing = this.interacted && this.saver() && this.speed() > SAVER_SLOW_FPS;
+    if (!rushing) yield* this.need(current);
     const zoomed = this.zoomUrl(current);
     if (zoomed) yield zoomed;
     const level = this.level();
-    for (let s = 1; s <= level; s++) {
-      const members = [...this.stages[s]].sort((a, b) => this.distance(a) - this.distance(b));
-      for (const i of members) yield this.baseUrl(i);
-      if (s === 1 && this.interacted) {
-        // Where the visitor is turning: the next frames ahead, then just behind.
-        for (let k = 1; k <= WINDOW_AHEAD; k++) yield this.baseUrl(mod(current + k * this.direction, n));
-        for (let k = 1; k <= WINDOW_BEHIND; k++) yield this.baseUrl(mod(current - k * this.direction, n));
-        if (this.zoom > 1) {
-          for (const j of [mod(current + this.direction, n), mod(current - this.direction, n)]) {
-            const url = this.zoomUrl(j);
-            if (url) yield url;
-          }
-        }
+    // Once turned by hand: the next few frames in the direction of the turn before anything else.
+    const near = this.interacted ? this.nearFrames(current) : { first: [], rest: [] };
+    for (const i of near.first) yield* this.need(i);
+    if (level >= 1) for (const i of this.byDistance(this.stages[1])) yield* this.need(i);
+    for (const i of near.rest) yield* this.need(i);
+    if (this.interacted && this.zoom > 1) {
+      for (const j of [mod(current + this.direction, n), mod(current - this.direction, n)]) {
+        const url = this.zoomUrl(j);
+        if (url) yield url;
       }
     }
+    for (let s = 2; s <= level; s++) for (const i of this.byDistance(this.stages[s])) yield* this.need(i);
   }
 
   /** Pool: how much this viewer's requests matter now (0: none to make). */
@@ -582,7 +834,8 @@ export class FrameLoader {
 
   /** Pool: the next request to make, or null. */
   take(): (() => Promise<void>) | null {
-    if (this.destroyed) return null;
+    // The poster is on its way: it is the first frame, so nothing is fetched until it is in.
+    if (this.destroyed || this.posterState === "pending") return null;
     const now = performance.now();
     for (const url of this.wanted()) {
       if (this.downloads.has(url) || this.inFlight.has(url)) continue;
@@ -614,7 +867,7 @@ export class FrameLoader {
       let blob: Blob | null = null;
       if (!this.useImages) {
         try {
-          const response = await fetch(url, { signal: controller.signal, mode: "cors", credentials: "omit" });
+          const response = await fetch(url, { signal: controller.signal, mode: "cors", credentials: "omit", headers: { Accept: FRAME_ACCEPT } });
           if (response.status === 404 || response.status === 410) throw new MissingFile();
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
           blob = await response.blob();
@@ -733,6 +986,9 @@ export class FrameLoader {
       let image: ImageBitmap;
       if (download.blob) {
         image = await createImageBitmap(download.blob, resize);
+      } else if (download.element) {
+        // Exactly the size budgeted for (an <img> may report another size than its file's).
+        image = await createImageBitmap(download.element, { resizeWidth: width, resizeHeight: height, resizeQuality: "high" });
       } else {
         const element = new Image();
         element.decoding = "async";
@@ -757,7 +1013,10 @@ export class FrameLoader {
       this.failures.set(url, { count: 3, until: Infinity });
     } finally {
       this.decoding.delete(url);
-      this.pumpDecodes();
+      // An <img> already decoded can resolve at once: let the page breathe before the next decode,
+      // so no decode-and-evict cycle can ever hold up the page.
+      if (download.element) setTimeout(() => this.pumpDecodes(), 0);
+      else this.pumpDecodes();
     }
   }
 
@@ -778,19 +1037,59 @@ export class FrameLoader {
     }
   }
 
-  /** Downloaded files are small, but not free: past 96 MB the least useful are dropped (the browser's cache keeps them). */
-  private trimDownloads(): void {
+  private downloadBytes(): number {
     let total = 0;
     for (const download of this.downloads.values()) total += download.bytes;
-    if (total <= 96 * MiB) return;
+    return total;
+  }
+
+  /** Downloaded files are small, but not free: past the device's budget the least useful are dropped (the browser's cache keeps them). */
+  private trimDownloads(): void {
+    let total = this.downloadBytes();
+    const budget = downloadBudget();
+    if (total <= budget) return;
     const keep = this.wantedFrames();
     for (const [url, download] of this.downloads) {
-      if (total <= 80 * MiB) break;
+      if (total <= budget * 0.8) break;
       const index = this.keyIndex.get(download.key);
       if (index !== undefined && keep.has(index)) continue;
       this.removeDownload(url);
       total -= download.bytes;
     }
+  }
+
+  /** Out of sight: requests other than for the frame on screen are stopped (they start again when it is back). */
+  private abortOutOfSight(): void {
+    if (this.visible && this.pageVisible) return;
+    const keep = this.frames[this.focus()]?.full;
+    for (const [url, controller] of this.inFlight) {
+      if (this.urlKeys.get(url) === keep) continue;
+      controller.abort();
+      this.counters.aborted++;
+    }
+  }
+
+  /** Uses the server-rendered poster <img> as the start frame's file, once it has loaded. */
+  private adoptPoster(element: HTMLImageElement): void {
+    this.posterState = "pending";
+    const settle = (loaded: boolean) => {
+      if (this.posterState !== "pending" || this.destroyed) return;
+      const url = element.currentSrc || element.src;
+      const key = this.frames[this.start]?.full;
+      if (loaded && url && key && element.naturalWidth > 0) {
+        this.posterState = "used";
+        this.remember(url, key);
+        this.addDownload(url, { key, blob: null, element, bytes: 0, width: Math.min(shownFileWidth(element), this.width) });
+        this.pumpDecodes();
+      } else {
+        this.posterState = "failed";
+      }
+      kick();
+    };
+    if (element.complete) return settle(element.naturalWidth > 0);
+    element.addEventListener("load", () => settle(true), { once: true });
+    element.addEventListener("error", () => settle(false), { once: true });
+    setTimeout(() => settle(element.complete && element.naturalWidth > 0), POSTER_WAIT_MS);
   }
 
   private scheduleTrim(): void {

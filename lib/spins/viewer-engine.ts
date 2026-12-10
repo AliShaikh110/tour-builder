@@ -1,3 +1,4 @@
+import { networkInfo } from "./delivery";
 import { FrameLoader, type LoaderFrame, type LoaderStats } from "./frame-loader";
 import type { SpinSettings } from "./types";
 
@@ -19,6 +20,8 @@ export interface EngineOptions {
   quality: number;
   /** A frame's file is gone: the spin changed since it was loaded. */
   onMissing?: () => void;
+  /** The start frame as a server-rendered <img>, used as the first frame (not downloaded again). */
+  poster?: HTMLImageElement | null;
 }
 
 export interface EngineState {
@@ -43,6 +46,38 @@ const ZOOM_EASE_MS = 70;
 
 const mod = (value: number, n: number) => ((value % n) + n) % n;
 
+/** How far (CSS pixels) a press must move before it counts as turning: more for a finger, which may be scrolling the page. */
+const DRAG_SLOP = { touch: 10, pen: 6, mouse: 3 } as const;
+
+/**
+ * What a press that has moved (dx, dy) is: still too little to tell ("wait"), the visitor turning
+ * (or, zoomed in, panning) the product ("turn"), or a finger scrolling the page past it ("scroll":
+ * mostly up or down; the browser takes it over). Only "turn" counts as interaction, so a visitor
+ * scrolling a shop page on a phone doesn't make the spin download every frame.
+ */
+export function dragIntent(dx: number, dy: number, pointerType: string, zoomed = false): "wait" | "turn" | "scroll" {
+  const slop = pointerType === "touch" ? DRAG_SLOP.touch : pointerType === "pen" ? DRAG_SLOP.pen : DRAG_SLOP.mouse;
+  const ax = Math.abs(dx);
+  const ay = Math.abs(dy);
+  if (ax < slop && ay < slop) return "wait";
+  // Zoomed in, a drag in any direction pans; a mouse can't scroll the page by dragging.
+  if (zoomed || pointerType !== "touch") return "turn";
+  return ax > ay ? "turn" : "scroll";
+}
+
+interface Drag {
+  x: number;
+  y: number;
+  position: number;
+  panX: number;
+  panY: number;
+  pointerType: string;
+  /** Moved far enough, the right way, to be turning it. */
+  confirmed: boolean;
+  /** A finger scrolling the page: the rest of this press is left alone. */
+  scrolling: boolean;
+}
+
 export class SpinEngine {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -54,6 +89,11 @@ export class SpinEngine {
   /** Which way the turn last went (1: forward), for loading ahead of it. */
   private direction: 1 | -1 = 1;
   private reducedMotion = false;
+  /**
+   * Doesn't turn by itself at first: the visitor asked for less motion, or for less data (Data
+   * Saver, a slow connection: turning needs frames all round). The play button still starts it.
+   */
+  private startsStill = false;
 
   /** Where in the turn we are, in frames; fractional while moving. */
   private position = 0;
@@ -70,7 +110,7 @@ export class SpinEngine {
   private resumeTimer: ReturnType<typeof setTimeout> | null = null;
 
   private pointers = new Map<number, { x: number; y: number }>();
-  private drag: { x: number; y: number; position: number; panX: number; panY: number } | null = null;
+  private drag: Drag | null = null;
   private pinch: { distance: number; zoom: number } | null = null;
   private moves: { t: number; position: number }[] = [];
   private lastTap = 0;
@@ -98,15 +138,18 @@ export class SpinEngine {
     this.ctx = ctx;
     this.onState = onState;
     this.reducedMotion = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const network = networkInfo();
+    this.startsStill = this.reducedMotion || network.saveData || network.slow;
     this.loader = new FrameLoader({
       frames: options.frames,
       width: options.width,
       height: options.height,
       quality: options.quality,
       startIndex: options.startIndex,
-      autoplay: options.settings.autoplay && !this.reducedMotion,
+      autoplay: options.settings.autoplay && !this.startsStill,
       onReady: () => this.wake(),
       onMissing: options.onMissing,
+      poster: options.poster,
     });
     this.update(options, true);
     this.listen();
@@ -125,7 +168,7 @@ export class SpinEngine {
     this.aspect = width > 0 && height > 0 ? width / height : 1;
     this.loader.setSize(width, height, quality);
     if (first || framesChanged || autoplayChanged) {
-      this.loader.setFrames(frames, startIndex, settings.autoplay && !this.reducedMotion);
+      this.loader.setFrames(frames, startIndex, settings.autoplay && !this.startsStill);
     }
     if (first || framesChanged) {
       this.position = frames.length ? mod(startIndex, frames.length) : 0;
@@ -134,7 +177,7 @@ export class SpinEngine {
     }
     if (autoplayChanged) {
       this.userPaused = false;
-      this.playing = settings.autoplay && !this.reducedMotion && frames.length > 1;
+      this.playing = settings.autoplay && !this.startsStill && frames.length > 1;
     }
     if (this.targetZoom > settings.maxZoom) this.zoomTo(settings.maxZoom);
     this.wake();
@@ -150,7 +193,8 @@ export class SpinEngine {
 
   play(): void {
     if (this.frames.length < 2) return;
-    this.loader.interact();
+    // Turning by itself needs only the first stage of frames.
+    this.loader.showIntent();
     this.userPaused = false;
     this.playing = true;
     this.clearResume();
@@ -216,7 +260,8 @@ export class SpinEngine {
     const index = this.current();
     if (index === this.lastIndex) return;
     this.lastIndex = index;
-    this.loader.setPosition(index, this.direction);
+    // Turned by the visitor (a drag, a flick, the keys), not by itself: that is what unlocks more frames.
+    this.loader.setPosition(index, this.direction, !this.playing);
   }
 
   // ---------------------------------------------------------------------------
@@ -370,7 +415,7 @@ export class SpinEngine {
   private scheduleResume(): void {
     this.clearResume();
     const delay = this.settings.resumeAutoplayMs;
-    if (!this.settings.autoplay || delay === null || this.userPaused || this.frames.length < 2) return;
+    if (!this.settings.autoplay || this.reducedMotion || delay === null || this.userPaused || this.frames.length < 2) return;
     this.resumeTimer = setTimeout(() => {
       if (this.targetZoom === 1 && !this.drag && !this.userPaused) {
         this.playing = true;
@@ -406,14 +451,18 @@ export class SpinEngine {
       canvas.setPointerCapture(event.pointerId);
       const point = this.local(event);
       this.pointers.set(event.pointerId, point);
-      this.noteInteraction();
+      // A mouse press is interest; a finger may be starting to scroll the page (only a tap or turn counts).
+      if (event.pointerType !== "touch") this.loader.showIntent();
       this.velocity = 0;
+      // A mouse (or pen) press holds the rotation at once, as grabbing it; a finger only once it turns it or taps.
+      if (event.pointerType !== "touch" && this.playing) this.pause(false);
       if (this.pointers.size === 2) {
         const [a, b] = [...this.pointers.values()];
         this.pinch = { distance: Math.hypot(a.x - b.x, a.y - b.y) || 1, zoom: this.targetZoom };
         this.drag = null;
+        this.noteInteraction();
       } else if (this.pointers.size === 1) {
-        this.drag = { ...point, position: this.position, panX: this.panX, panY: this.panY };
+        this.drag = { ...point, position: this.position, panX: this.panX, panY: this.panY, pointerType: event.pointerType, confirmed: false, scrolling: false };
         this.moves = [{ t: performance.now(), position: this.position }];
         canvas.style.cursor = "grabbing";
       }
@@ -430,16 +479,29 @@ export class SpinEngine {
         this.zoomTo(this.pinch.zoom * (distance / this.pinch.distance), (a.x + b.x) / 2, (a.y + b.y) / 2);
         return;
       }
-      if (!this.drag) return;
-      const dx = point.x - this.drag.x;
-      const dy = point.y - this.drag.y;
+      const drag = this.drag;
+      if (!drag || drag.scrolling) return;
+      if (!drag.confirmed) {
+        const intent = dragIntent(point.x - drag.x, point.y - drag.y, drag.pointerType, this.targetZoom > 1);
+        if (intent === "wait") return;
+        if (intent === "scroll") {
+          drag.scrolling = true;
+          return;
+        }
+        // Turning it: from here on (so the first few pixels don't make it jump).
+        Object.assign(drag, { x: point.x, y: point.y, position: this.position, panX: this.panX, panY: this.panY, confirmed: true });
+        this.moves = [{ t: performance.now(), position: this.position }];
+        this.noteInteraction();
+      }
+      const dx = point.x - drag.x;
+      const dy = point.y - drag.y;
       if (this.targetZoom > 1) {
-        this.panX = this.drag.panX + dx;
-        this.panY = this.drag.panY + dy;
+        this.panX = drag.panX + dx;
+        this.panY = drag.panY + dy;
         this.clampPan();
       } else if (this.frames.length > 1) {
         const n = this.frames.length;
-        const next = this.drag.position + (dx / this.cssWidth) * n * this.settings.dragSensitivity;
+        const next = drag.position + (dx / this.cssWidth) * n * this.settings.dragSensitivity;
         if (next !== this.position) this.direction = next > this.position ? 1 : -1;
         this.position = next;
         const now = performance.now();
@@ -455,7 +517,15 @@ export class SpinEngine {
       if (this.pointers.size === 1) {
         // One finger left after a pinch: carry on from here without a jump.
         const [point] = [...this.pointers.values()];
-        this.drag = { ...point, position: this.position, panX: this.panX, panY: this.panY };
+        this.drag = {
+          ...point,
+          position: this.position,
+          panX: this.panX,
+          panY: this.panY,
+          pointerType: event.pointerType,
+          confirmed: true,
+          scrolling: false,
+        };
         return;
       }
       if (this.pointers.size) return;
@@ -464,10 +534,14 @@ export class SpinEngine {
       this.drag = null;
       if (!drag) return this.scheduleResume();
 
-      // A quick tap twice: zoom in there, or back out.
-      const point = this.local(event);
-      const tap = Math.hypot(point.x - drag.x, point.y - drag.y) < 8;
-      if (tap && event.type === "pointerup") {
+      if (!drag.confirmed) {
+        // A finger that scrolled the page (the browser took it over): nothing happened to the spin.
+        if (drag.scrolling || event.type === "pointercancel") {
+          if (drag.pointerType !== "touch") this.scheduleResume();
+          return;
+        }
+        // A tap. Twice quickly: zoom in there, or back out.
+        const point = this.local(event);
         const now = performance.now();
         if (now - this.lastTap < 320 && this.settings.maxZoom > 1) {
           this.lastTap = 0;
@@ -476,6 +550,10 @@ export class SpinEngine {
           return;
         }
         this.lastTap = now;
+        this.loader.showIntent();
+        // Once: holds the rotation for a moment (a mouse press already did).
+        if (this.playing) this.pause(false);
+        return this.scheduleResume();
       }
 
       // A flick keeps turning for a moment.
@@ -529,9 +607,12 @@ export class SpinEngine {
     document.addEventListener("visibilitychange", pageShown);
     this.cleanups.push(() => document.removeEventListener("visibilitychange", pageShown));
 
-    // About to be turned (a pointer over it, or keyboard focus): worth having the first frames ready.
+    // About to be turned (a mouse over it, or keyboard focus): worth having the first frames ready.
+    // Not a finger landing on it: that may be the start of a page scroll (a tap or turn counts instead).
     const intent = () => this.loader.showIntent();
-    on(canvas, "pointerenter", intent);
+    on(canvas, "pointerenter", (event) => {
+      if (event.pointerType !== "touch") intent();
+    });
     const focusTarget = canvas.parentElement ?? canvas;
     focusTarget.addEventListener("focusin", intent);
     this.cleanups.push(() => focusTarget.removeEventListener("focusin", intent));

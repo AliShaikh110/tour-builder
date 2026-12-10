@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { evenlySpread, FrameLoader, stageSizes, type LoaderFrame } from "../frame-loader";
+import { budgetsFor, evenlySpread, FrameLoader, nestedStages, shownFileWidth, stageSizes, type LoaderFrame } from "../frame-loader";
 import { ladderWidth, variantUrl } from "../delivery";
 
 // The viewer's loading, with fake downloads and decoding: which files it asks for, when, and how
@@ -13,6 +13,22 @@ describe("stages", () => {
     expect(stageSizes(180)).toEqual([1, 36, 120, 180]);
     expect(stageSizes(360)).toEqual([1, 36, 120, 360]);
     expect(stageSizes(24)).toEqual([1, 24]);
+  });
+
+  it("builds each stage on the one before, so they really add up to 1, 36, 120 and every frame", () => {
+    for (const [n, start] of [[360, 0], [360, 17], [180, 5], [120, 0], [72, 3]]) {
+      const sizes = stageSizes(n);
+      const stages = nestedStages(n, sizes, start);
+      stages.forEach((stage, s) => {
+        expect(new Set(stage).size).toBe(sizes[s]);
+        if (s > 0) for (const i of stages[s - 1]) expect(stage).toContain(i);
+      });
+      expect(stages[0]).toEqual([start]);
+    }
+    // The 120 of 360: no gap wider than 5 frames (a 36-frame stage leaves gaps of 10).
+    const sorted = [...nestedStages(360, [1, 36, 120, 360], 0)[2]].sort((a, b) => a - b);
+    const gaps = sorted.map((v, k) => (k + 1 < sorted.length ? sorted[k + 1] : sorted[0] + 360) - v);
+    expect(Math.max(...gaps)).toBeLessThanOrEqual(5);
   });
 
   it("spreads a stage evenly round the turn from the start frame", () => {
@@ -33,6 +49,22 @@ describe("CDN sizes", () => {
     expect(variantUrl(url, null, 82)).toBe(url);
     // Storage without a CDN keeps its address.
     expect(variantUrl("http://localhost:4000/uploads/spins/a/1.webp", 640, 82)).toBe("http://localhost:4000/uploads/spins/a/1.webp");
+  });
+});
+
+describe("memory budgets", () => {
+  const MiB = 1024 * 1024;
+  it("scale with the device's memory, within limits", () => {
+    expect(budgetsFor({ memoryGB: 2, coarse: true, iframe: false })).toEqual({ decoded: 64 * MiB, downloads: 24 * MiB });
+    expect(budgetsFor({ memoryGB: 8, coarse: false, iframe: false })).toEqual({ decoded: 256 * MiB, downloads: 96 * MiB });
+    expect(budgetsFor({ memoryGB: 0.5, coarse: true, iframe: false })).toEqual({ decoded: 48 * MiB, downloads: 24 * MiB });
+    // Safari and Firefox don't say: a phone is taken for 3 GB, a computer for 8.
+    expect(budgetsFor({ memoryGB: undefined, coarse: true, iframe: false }).decoded).toBe(96 * MiB);
+  });
+
+  it("are halved inside an embed, which shares the device with the host page and other embeds", () => {
+    expect(budgetsFor({ memoryGB: 8, coarse: false, iframe: true })).toEqual({ decoded: 128 * MiB, downloads: 48 * MiB });
+    expect(budgetsFor({ memoryGB: 2, coarse: true, iframe: true })).toEqual({ decoded: 32 * MiB, downloads: 16 * MiB });
   });
 });
 
@@ -80,10 +112,27 @@ async function settle(loader: FrameLoader) {
   }
 }
 
-function makeLoader(frames: LoaderFrame[], { autoplay = false, size = 800 } = {}) {
-  const loader = new FrameLoader({ frames, width: size, height: size, quality: 82, startIndex: 0, autoplay, onReady: () => undefined });
-  loader.setDisplayWidth(600);
+function makeLoader(frames: LoaderFrame[], { autoplay = false, size = 800, shown = 600, poster = null as HTMLImageElement | null, dwellMs = 0 } = {}) {
+  const loader = new FrameLoader({ frames, width: size, height: size, quality: 82, startIndex: 0, autoplay, onReady: () => undefined, poster, dwellMs });
+  loader.setDisplayWidth(shown);
   return loader;
+}
+
+/** The visitor drags it round by hand, `frames` frames forward one at a time, letting loading catch up as it goes. */
+async function turnByHand(loader: FrameLoader, from: number, frames: number, n: number) {
+  loader.interact();
+  for (let k = 1; k <= frames; k++) {
+    loader.setPosition((from + k) % n, 1, true);
+    if (k % 6 === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+}
+
+const frameNumber = (url: string) => Number(/\/(\d+)(-p)?\.webp$/.exec(url)![1]);
+
+/** Pretends the browser reports Data Saver (navigator.connection.saveData). */
+function dataSaver(on: boolean) {
+  if (on) Object.defineProperty(globalThis.navigator, "connection", { value: { saveData: true, effectiveType: "4g" }, configurable: true });
+  else delete (globalThis.navigator as { connection?: unknown }).connection;
 }
 
 const loaders: FrameLoader[] = [];
@@ -102,9 +151,13 @@ describe("FrameLoader", () => {
     expect(loader.stats().framesLoaded).toBe(1);
   });
 
-  it("gives a visitor who never turns it 36 of 360 frames, spread round the turn", async () => {
+  it("gives a visitor who shows no interest only the first frame, and 36 spread round the turn once they do", async () => {
     const loader = track(makeLoader(localFrames(360)));
     loader.setVisible(true);
+    await settle(loader);
+    expect(loader.stats().framesLoaded).toBe(1);
+    expect(loader.stats().stage).toBe(0);
+    loader.showIntent();
     await settle(loader);
     const stats = loader.stats();
     expect(stats.framesLoaded).toBe(36);
@@ -136,28 +189,82 @@ describe("FrameLoader", () => {
     expect(loader.stats().framesLoaded).toBe(36);
   });
 
-  it("loads the rest once the visitor turns it, each file once, frames ahead of the turn first", async () => {
+  it("after a first small drag loads the frames next to it, not the rest of the spin", async () => {
     const loader = track(makeLoader(localFrames(360)));
     loader.setVisible(true);
+    loader.showIntent();
     await settle(loader);
+    // It had turned by itself to frame 105 when the visitor took hold and dragged it one frame on.
+    loader.setPosition(105, 1);
     const before = requested.length;
     loader.interact();
-    loader.setPosition(105, 1);
+    loader.setPosition(106, 1, true);
     await new Promise((resolve) => setTimeout(resolve, 0));
     await new Promise((resolve) => setTimeout(resolve, 0));
-    // The frame on screen and the ones just ahead of the turn come before the rest.
-    const next = requested.slice(before, before + 6).map((u) => Number(/\/(\d+)(-p)?\.webp$/.exec(u)![1]));
-    // 105 isn't in the first spread (every 10th frame), so it comes first, then the frames after it.
-    expect(next.slice(0, 4)).toEqual([105, 106, 107, 108]);
+    // The frame on screen and the ones just ahead of the turn come first.
+    const next = requested.slice(before, before + 4).map(frameNumber);
+    expect(next).toEqual([106, 107, 108, 109]);
     await settle(loader);
-    expect(loader.stats().framesLoaded).toBe(360);
+    const stats = loader.stats();
+    // The first stage (36) plus the frames round 105: nowhere near 360.
+    expect(stats.framesLoaded).toBeGreaterThan(36);
+    expect(stats.framesLoaded).toBeLessThan(60);
+    expect(stats.stage).toBe(1);
     expect(new Set(requested).size).toBe(requested.length);
   });
 
-  it("asks a 72-frame spin for no more than its 72 frames", async () => {
-    const loader = track(makeLoader(cdnFrames(72)));
+  it("loads 120 frames after a quarter turn by hand, and every frame only after a whole turn", async () => {
+    const loader = track(makeLoader(localFrames(360)));
+    loader.setVisible(true);
+    await settle(loader);
+    await turnByHand(loader, 0, 60, 360);
+    await settle(loader);
+    expect(loader.stats().stage).toBe(1);
+    expect(loader.stats().framesLoaded).toBeLessThan(120);
+    await turnByHand(loader, 60, 40, 360);
+    await settle(loader);
+    expect(loader.stats().stage).toBe(2);
+    // The 120 spread round the turn, plus the frames the visitor turned through (loaded as they came near).
+    expect(loader.stats().framesLoaded).toBeGreaterThanOrEqual(120);
+    expect(loader.stats().framesLoaded).toBeLessThan(120 + 110);
+    await turnByHand(loader, 100, 270, 360);
+    await settle(loader);
+    expect(loader.stats().stage).toBe(3);
+    expect(loader.stats().framesLoaded).toBe(360);
+    // Every file asked for once.
+    expect(new Set(requested).size).toBe(requested.length);
+  });
+
+  it("loads the first stage of a spin that turns by itself only once it has stayed on screen a moment", async () => {
+    const loader = track(makeLoader(localFrames(360), { autoplay: true, dwellMs: 150 }));
+    // Scrolled past: on screen for less than the dwell.
+    loader.setVisible(true);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    loader.setVisible(false);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await settle(loader);
+    expect(loader.stats().framesLoaded).toBeLessThanOrEqual(1);
+    // Stays on screen.
+    loader.setVisible(true);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await settle(loader);
+    expect(loader.stats().framesLoaded).toBe(36);
+  });
+
+  it("doesn't count turning by itself as the visitor turning it", async () => {
+    const loader = track(makeLoader(localFrames(360), { autoplay: true }));
     loader.setVisible(true);
     loader.interact();
+    for (let position = 0; position < 720; position += 3) loader.setPosition(position % 360, 1, false);
+    await settle(loader);
+    expect(loader.stats().turned).toBe(0);
+    expect(loader.stats().stage).toBe(1);
+  });
+
+  it("asks a 72-frame spin for its 72 frames at the CDN width once it has been turned, each once", async () => {
+    const loader = track(makeLoader(cdnFrames(72)));
+    loader.setVisible(true);
+    await turnByHand(loader, 0, 20, 72);
     await settle(loader);
     const stats = loader.stats();
     expect(stats.stages).toEqual([1, 36, 72]);
@@ -167,13 +274,124 @@ describe("FrameLoader", () => {
     expect(requested.length).toBeLessThanOrEqual(73);
   });
 
+  it("with Data Saver: nothing past the first frame without interest, and never more than 120 frames", async () => {
+    dataSaver(true);
+    try {
+      const loader = track(makeLoader(localFrames(360), { autoplay: true }));
+      loader.setVisible(true);
+      await settle(loader);
+      expect(loader.stats().framesLoaded).toBe(1);
+      expect(loader.stats().saver).toBe(true);
+      loader.showIntent();
+      await settle(loader);
+      expect(loader.stats().framesLoaded).toBe(36);
+      await turnByHand(loader, 0, 400, 360);
+      await settle(loader);
+      expect(loader.stats().stage).toBe(2);
+      // 120 spread round the turn, plus the few next to where it stopped (turning fast, no frames in between).
+      expect(loader.stats().framesLoaded).toBeLessThanOrEqual(120 + 6);
+    } finally {
+      dataSaver(false);
+    }
+  });
+
+  it("uses the server-rendered poster as the first frame instead of downloading it", async () => {
+    const frames = localFrames(360);
+    const poster = { complete: true, naturalWidth: 800, currentSrc: frames[0].full, src: frames[0].full, addEventListener: vi.fn() } as unknown as HTMLImageElement;
+    const loader = track(makeLoader(frames, { poster }));
+    await settle(loader);
+    const stats = loader.stats();
+    expect(stats.posterUsed).toBe(true);
+    expect(stats.framesLoaded).toBe(1);
+    expect(stats.decodedFrames).toBe(1);
+    expect(requested).toEqual([]);
+    expect(loader.frameFor(0)).not.toBeNull();
+  });
+
+  it("budgets the poster at its file's real size, so a tight memory budget doesn't loop decoding it", async () => {
+    // A phone: the 800 px file shown 366 px wide, which naturalWidth reports (srcset density).
+    Object.defineProperty(globalThis.navigator, "deviceMemory", { value: 1, configurable: true });
+    try {
+      const frames = localFrames(359);
+      const poster = {
+        complete: true,
+        naturalWidth: 366,
+        currentSrc: frames[8].full,
+        src: frames[8].full,
+        srcset: `${frames[8].thumb} 480w, ${frames[8].full} 800w`,
+        addEventListener: vi.fn(),
+      } as unknown as HTMLImageElement;
+      const loader = track(new FrameLoader({ frames, width: 800, height: 800, quality: 82, startIndex: 8, autoplay: true, onReady: () => undefined, poster, dwellMs: 0 }));
+      loader.setDisplayWidth(914);
+      loader.setVisible(true);
+      for (let p = 8; p < 200; p++) {
+        loader.setPosition(p, 1);
+        loader.frameFor(p);
+        if (p % 4 === 0) await new Promise((resolve) => setTimeout(resolve, 3));
+      }
+      await settle(loader);
+      const stats = loader.stats();
+      expect(stats.posterUsed).toBe(true);
+      expect(stats.decodedBytes).toBeLessThanOrEqual(stats.budgetBytes + 800 * 800 * 4);
+      // The poster stood in for frame 8's file: it wasn't downloaded again.
+      expect(requested).not.toContain(frames[8].full);
+    } finally {
+      delete (globalThis.navigator as { deviceMemory?: number }).deviceMemory;
+    }
+  });
+
+  it("reads the width of the file an <img> shows from its srcset, ImageKit commas and all", () => {
+    const element = (currentSrc: string, srcset: string, naturalWidth = 300) => ({ currentSrc, src: currentSrc, srcset, naturalWidth }) as unknown as HTMLImageElement;
+    const ik = "https://ik.imagekit.io/x/tr:w-480,q-82/spins/a.webp";
+    const orig = "https://ik.imagekit.io/x/tr:orig-true/spins/a.webp";
+    expect(shownFileWidth(element(ik, `https://ik.imagekit.io/x/tr:w-320,q-82/spins/a.webp 320w, ${ik} 480w, ${orig} 1080w`))).toBe(480);
+    expect(shownFileWidth(element(orig, `${ik} 480w, ${orig} 1080w`))).toBe(1080);
+    // No srcset, or not found in it: its own width.
+    expect(shownFileWidth(element(orig, ""))).toBe(300);
+  });
+
+  it("waits for a poster still loading, then fetches the frame at the size shown if the poster is smaller", async () => {
+    const frames = localFrames(36);
+    const listeners: Record<string, () => void> = {};
+    const poster = {
+      complete: false,
+      naturalWidth: 0,
+      currentSrc: "",
+      src: frames[0].thumb!,
+      addEventListener: (type: string, listener: () => void) => (listeners[type] = listener),
+    } as unknown as HTMLImageElement;
+    const loader = track(makeLoader(frames, { poster, shown: 700 }));
+    loader.setVisible(true);
+    await settle(loader);
+    expect(requested).toEqual([]);
+    Object.assign(poster, { complete: true, naturalWidth: 480, currentSrc: frames[0].thumb });
+    listeners.load();
+    await settle(loader);
+    // The 480 px preview is on screen; the 800 px frame follows (no quick copy: the poster was it).
+    expect(requested).toEqual([frames[0].full]);
+  });
+
+  it("stops its requests when it goes out of sight", async () => {
+    const loader = track(makeLoader(localFrames(360)));
+    loader.setVisible(true);
+    await turnByHand(loader, 0, 3, 360);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(loader.stats().inFlight).toBeGreaterThan(0);
+    loader.setVisible(false);
+    await settle(loader);
+    expect(loader.stats().aborted).toBeGreaterThan(0);
+    const after = requested.length;
+    await settle(loader);
+    expect(requested.length).toBe(after);
+  });
+
   it("keeps decoded frames within the memory budget", async () => {
     Object.defineProperty(globalThis.navigator, "deviceMemory", { value: 2, configurable: true });
     try {
       const loader = track(makeLoader(localFrames(360), { size: 2000 }));
       loader.setDisplayWidth(1200);
       loader.setVisible(true);
-      loader.interact();
+      await turnByHand(loader, 0, 365, 360);
       await settle(loader);
       const stats = loader.stats();
       expect(stats.budgetBytes).toBeLessThanOrEqual(64 * 1024 * 1024);
